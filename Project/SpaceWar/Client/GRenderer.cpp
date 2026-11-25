@@ -1151,6 +1151,7 @@ namespace swc {
 		//  칸 채우기(해 가시도 + 산란 빛) → 줄 더하기 → HDR 에 얹기. [7b] 파티클이 해 가시도 · 앞 안개를 픽셀마다 읽는다.
 		//  카메라 · 해가 지난 프레임과 같으면 칸을 지난 값과 섞는다(kFogHistoryBlend — 시험용, 재투영 없음).
 		static constexpr UINT  kFroxelX = 160, kFroxelY = 90, kFroxelZ = 64;   // Volumetric.hlsl kFX · kFY · kFZ
+		static constexpr bool  kVolumetricEnabled = true;  // false = [5b] 를 건너뛴다(프레임 시간 실측의 «볼륨 없음» 기준 — 그때만 잠깐 바꿔 빌드)
 		static constexpr float kFroxelNear = 0.5f, kFroxelFar = 100.0f;      // 안개를 더하는 거리(m)
 		static constexpr float kFogExtinction = 0.02f;     // 안개 소멸 계수(1/m) [시험값 — 50 m 에서 남는 빛 37 %. 첫 시험 0.012 는 빛줄기가 거의 안 보였다]
 		static constexpr float kFogAlbedo = 0.9f;
@@ -5985,7 +5986,7 @@ namespace swc {
 		//  [7b] 파티클이 ① 의 해 가시도 · ② 의 앞 안개를 읽는다(아래 [7b] 에서 읽기 상태로).
 		impl->MarkGpuTime(L"[5b] 볼륨");
 		impl->volumetricLive = false;
-		if (rtActive && impl->froxelFillPso && impl->volumetricCBData && impl->bindlessHeap && !impl->bindlessOverflow &&
+		if (Impl::kVolumetricEnabled && rtActive && impl->froxelFillPso && impl->volumetricCBData && impl->bindlessHeap && !impl->bindlessOverflow &&
 			impl->debugMode == 0 && impl->accel.InstanceCount() > 0)
 		{
 			const UINT cur = impl->froxelCurrent, prev = cur ^ 1u;
@@ -6514,7 +6515,10 @@ namespace swc {
 
 		// WaitForGpu 가 frameIndex 를 다음 백버퍼로 바꾸므로 이번 프레임 슬롯을 먼저 잡아 둔다.
 		const UINT slot = impl->frameIndex;
-		impl->swapChain->Present(1, 0);
+		// 2026-11-25 갓레이 시험 브랜치 — 사용자 «프레임 레이트 예산은 어떤지 실측도 해줘»: 수직 동기화를 끄고 잰다
+		//  (켜면 프레임 간격이 주사율에 묶이고, 일이 적을 때 GPU 클럭이 내려가 구간 시간이 부풀어 방식 차이가 흐려진다).
+		static constexpr bool kVsync = false;
+		impl->swapChain->Present(kVsync ? 1 : 0, 0);
 		const bool finished = impl->WaitForGpu();
 		impl->frameOpen = false;
 
