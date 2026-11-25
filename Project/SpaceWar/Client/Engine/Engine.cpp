@@ -229,11 +229,16 @@ namespace
 	// 2026-11-25 사용자 «프레임 레이트 예산은 어떤지 실측도 해줘» — 촬영과 같은 자리 · 같은 장면(거리 × 줌 없음 · 줌)마다 세워 재고,
 	//  끝으로 d30 줌 없음 자리에서 W + Shift 로 달리며 카메라를 돌려(kFrameBudgetTurnRate) 잰다. 결과 = exe 옆 godray_<방식>\frame_budget.txt.
 	//  ★ 수직 동기화를 끄고 잰다(GRenderer.cpp EndFrame kVsync) — 프레임 간격이 실제 일의 시간이 된다. 피격 효과는 내지 않는다.
-	constexpr bool   kGodrayTakeShots   = false;   // 촬영(PNG). 이번 실측에서는 끔 — 이미 찍어 작업 폴더로 옮긴 그림을 덮지 않게
+	constexpr bool   kGodrayTakeShots   = true;    // 촬영(PNG) 뒤 실측. 결과 폴더(godray_<방식>)는 실행마다 작업 폴더로 옮긴다(덮이지 않게)
 	constexpr bool   kGodrayMeasure     = true;
 	constexpr double kGodrayMeasureTime = 8.0;     // s — 장면마다(GPU 보고 2 초마다 — 첫 보고는 버린다)
 	constexpr double kGodrayRunWarmup   = 2.0;     // s — 달리기 시작 직후
 	constexpr double kGodrayRunTime     = 12.0;    // s
+	// 2026-11-25 사용자 «예측대로 코드 수정하면 퀄리티는 어떻게 변해?» — 월드 겹 레이 수를 줄이면 칸 값이 흔들릴 수 있어, 장면마다
+	//  피격 효과 전에 같은 화면을 kGodrayFlickerGap 간격으로 두 장씩 찍는다(godray_<방식>\깜빡임\). 정지 = froxel 이력 섞기 그대로,
+	//  움직임 = 이력 끔(GRenderer::SetVolumetricHistoryOff — 카메라가 움직일 때와 같은 상태). 두 장 차이 = 깜빡임.
+	constexpr bool   kGodrayFlicker     = true;
+	constexpr double kGodrayFlickerGap  = 0.3;     // s — 두 장 사이(월드 겹 칸이 여러 번 다시 재지는 시간)
 
 	double Milliseconds(std::chrono::steady_clock::duration d)
 	{
@@ -2689,6 +2694,7 @@ namespace swc {
 		{
 			godrayFolder = ExeDirectory() + L"godray_" + kGodrayMethod + L"\\";
 			CreateDirectoryW(godrayFolder.c_str(), nullptr);
+			CreateDirectoryW((godrayFolder + L"깜빡임").c_str(), nullptr);
 			RequestDebugPlanet(0);   // Verdant
 			godrayStage = 1;
 			godrayTime = 0.0;
@@ -2837,15 +2843,51 @@ namespace swc {
 			return;
 		}
 
-		// godrayStage == 2 — 장면 하나: 세우고 기다림 → 피격 효과 → 기다림 → 찍기 요청 → 두 프레임 넘김 → 다음 장면
-		if (godrayPhase == 0)
+		// godrayStage == 2 — 장면 하나: 세우고 기다림 → (깜빡임 4장, kGodrayFlicker) → 피격 효과 → 기다림 → 찍기 요청 → 두 프레임 넘김 → 다음 장면
+		auto emitImpact = [this]()
 		{
-			if (godrayTime < kGodraySettle) return;
 			const Vec3d up = planet.Up(godrayHit);
 			const XMFLOAT3& e = camera.EyePosition();
 			particles.EmitImpact(ParticleSystem::Surface::Ground, godrayHit, up, up, Vec3d{ double(e.x), double(e.y), double(e.z) });
 			godrayPhase = 1;
 			godrayTime = 0.0;
+		};
+		if (godrayPhase == 0)
+		{
+			if (godrayTime < kGodraySettle) return;
+			if (kGodrayFlicker)
+			{
+				godrayPhase = 10;
+				godrayTime = 0.0;
+				return;
+			}
+			emitImpact();
+			return;
+		}
+		// 깜빡임(phase 10 ~ 16): 정지1 · 정지2 찍기 → 이력 끔 → 움직임1 · 움직임2 찍기 → 이력 켬 → 다시 kGodraySettle 기다린 뒤 피격 효과.
+		//  이력을 바꾸는 단계는 앞 찍기 요청이 처리될 시간(0.1 s)을 두고 바꾼다.
+		if (godrayPhase >= 10)
+		{
+			const int step = godrayPhase - 10;
+			const double wait = (step == 2 || step == 5) ? 0.1 : (step == 6 ? kGodraySettle : kGodrayFlickerGap);
+			if (godrayTime < wait) return;
+			godrayTime = 0.0;
+			if (step == 2 || step == 5)
+				renderer.SetVolumetricHistoryOff(step == 2);
+			else if (step < 6)
+			{
+				static constexpr const wchar_t* kFlickerNames[5] = { L"정지1", L"정지2", L"", L"움직임1", L"움직임2" };
+				wchar_t name[96];
+				swprintf_s(name, L"깜빡임\\d%02d_%s_%s.png", int(kGodrayDistances[godrayShot / kViews]),
+					godrayAiming ? L"줌" : L"줌없음", kFlickerNames[step]);
+				renderer.RequestScreenshot(godrayFolder + name);
+			}
+			else
+			{
+				emitImpact();
+				return;
+			}
+			++godrayPhase;
 			return;
 		}
 		if (godrayPhase == 1)

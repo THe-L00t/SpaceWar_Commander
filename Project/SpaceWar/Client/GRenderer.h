@@ -88,6 +88,8 @@ namespace swc {
 		void SetSunDirection(const DirectX::XMFLOAT3&);
 		// 2026-11-25 갓레이 시험 브랜치 — 다음 EndFrame 의 화면(백버퍼, UI 포함)을 PNG 로 쓴다(Engine 자동 촬영).
 		void RequestScreenshot(const std::wstring& path);
+		// 2026-11-25 갓레이 시험 — true 면 [5b] froxel 칸을 지난 프레임 값과 섞지 않는다(카메라가 움직일 때와 같은 상태 — Engine 깜빡임 촬영).
+		void SetVolumetricHistoryOff(bool);
 		void SetDebugMode(uint32_t);
 		uint32_t DebugMode() const;
 		const RenderStats& Stats() const;

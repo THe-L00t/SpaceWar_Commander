@@ -1167,6 +1167,7 @@ namespace swc {
 		UINT                        froxelCurrent = 0;      // 이번 프레임에 쓸 칸 · 해 가시도 번호(지난 것 = 1 − 이 값)
 		UINT                        froxelLive = 0;         // 이번 프레임에 [7b] 가 읽을 번호
 		bool                        froxelHistoryValid = false;
+		bool                        fogHistoryOff = false;   // SetVolumetricHistoryOff — 깜빡임 촬영의 «움직임»(지난 칸과 섞지 않음)
 		bool                        volumetricLive = false;
 		XMFLOAT4X4                  froxelPrevViewProj{};
 		XMFLOAT3                    froxelPrevSunDir{};
@@ -5990,7 +5991,7 @@ namespace swc {
 			impl->debugMode == 0 && impl->accel.InstanceCount() > 0)
 		{
 			const UINT cur = impl->froxelCurrent, prev = cur ^ 1u;
-			const bool sameView = impl->froxelHistoryValid &&
+			const bool sameView = !impl->fogHistoryOff && impl->froxelHistoryValid &&
 				memcmp(&impl->froxelPrevViewProj, &view.viewProj, sizeof(XMFLOAT4X4)) == 0 &&
 				memcmp(&impl->froxelPrevSunDir, &impl->sunDir, sizeof(XMFLOAT3)) == 0;
 			VolumetricConstants vc = {};
@@ -6592,6 +6593,7 @@ namespace swc {
 	const RayTracingParams& GRenderer::GetRayTracingParams() const { return impl->rtParams; }
 	void GRenderer::SetSunDirection(const XMFLOAT3& d) { impl->sunDir = d; }
 	void GRenderer::RequestScreenshot(const std::wstring& path) { impl->screenshotRequest = path; }
+	void GRenderer::SetVolumetricHistoryOff(bool off) { impl->fogHistoryOff = off; }
 	void GRenderer::SetDebugMode(uint32_t m) { impl->debugMode = m; }
 	uint32_t GRenderer::DebugMode() const { return impl->debugMode; }
 	const RenderStats& GRenderer::Stats() const { return impl->stats; }
