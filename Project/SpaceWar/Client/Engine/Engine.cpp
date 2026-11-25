@@ -226,6 +226,14 @@ namespace
 	constexpr double         kGodraySettle = 2.5;      // s — 세운 뒤(카메라 · 줌 따라잡기 · 오브젝트 다시 고르기 · GI · 볼륨 섞기)
 	constexpr double         kGodraySmokeAge = 0.7;    // s — 피격 효과를 낸 뒤 찍을 때까지(연기가 퍼진 뒤 · 먼지는 거의 진 뒤)
 	constexpr double kFrameBudgetTurnRate   = 10.0 * 3.14159265358979 / 180.0;   // rad/s — 10°/s (11 m/s 면 반지름 약 63 m 원)
+	// 2026-11-25 사용자 «프레임 레이트 예산은 어떤지 실측도 해줘» — 촬영과 같은 자리 · 같은 장면(거리 × 줌 없음 · 줌)마다 세워 재고,
+	//  끝으로 d30 줌 없음 자리에서 W + Shift 로 달리며 카메라를 돌려(kFrameBudgetTurnRate) 잰다. 결과 = exe 옆 godray_<방식>\frame_budget.txt.
+	//  ★ 수직 동기화를 끄고 잰다(GRenderer.cpp EndFrame kVsync) — 프레임 간격이 실제 일의 시간이 된다. 피격 효과는 내지 않는다.
+	constexpr bool   kGodrayTakeShots   = false;   // 촬영(PNG). 이번 실측에서는 끔 — 이미 찍어 작업 폴더로 옮긴 그림을 덮지 않게
+	constexpr bool   kGodrayMeasure     = true;
+	constexpr double kGodrayMeasureTime = 8.0;     // s — 장면마다(GPU 보고 2 초마다 — 첫 보고는 버린다)
+	constexpr double kGodrayRunWarmup   = 2.0;     // s — 달리기 시작 직후
+	constexpr double kGodrayRunTime     = 12.0;    // s
 
 	double Milliseconds(std::chrono::steady_clock::duration d)
 	{
@@ -1107,7 +1115,8 @@ namespace swc {
 				UpdateFrameBudget(dt, Milliseconds(renderStart - updateStart),
 					Milliseconds(renderEnd - renderStart) - lastEndFrameMs, lastEndFrameMs);
 			if (kAutoGodrayCapture)
-				UpdateGodrayCapture(dt);   // 2026-11-25 갓레이 시험 브랜치
+				UpdateGodrayCapture(dt, Milliseconds(renderStart - updateStart),
+					Milliseconds(renderEnd - renderStart) - lastEndFrameMs, lastEndFrameMs);   // 2026-11-25 갓레이 시험 브랜치
 		}
 	}
 
@@ -1771,7 +1780,10 @@ namespace swc {
 		if (kAutoFrameBudget && budgetMoving)
 			camera.AddLook(float(kFrameBudgetTurnRate * double(dt)), 0.0f);
 		// 2026-11-25 갓레이 시험 브랜치 — 자동 촬영 중에는 줌 여부를 정하고 맞은 곳(연기 가운데 높이)을 화면 가운데에 둔다
-		if (kAutoGodrayCapture && godrayStage == 2)
+		//  (실측 «달리기» 중에는 맞은 곳 대신 카메라를 일정하게 돌린다 — 자동 프레임 시간 측정 «움직이며» 와 같은 규칙)
+		if (kAutoGodrayCapture && godrayMoving)
+			camera.AddLook(float(kFrameBudgetTurnRate * double(dt)), 0.0f);
+		if (kAutoGodrayCapture && (godrayStage == 2 || godrayStage == 4) && !godrayMoving)
 		{
 			camera.SetAiming(godrayAiming);
 			camera.AimAt(controller.Position(), controller.Up(), godrayHit + planet.Up(godrayHit) * 1.0);
@@ -2657,7 +2669,19 @@ namespace swc {
 		return true;
 	}
 
-	void Engine::UpdateGodrayCapture(float dt)
+	void Engine::ResetGodrayMeasure()
+	{
+		godrayFrames = 0;
+		godrayDtSum = godrayDtMax = 0.0;
+		godrayUpdateSum = godrayRenderSum = godrayEndSum = 0.0;
+		godrayReportMark = renderer.GpuTimeReportCount();
+		godraySkipFirstReport = true;
+		godrayGpuReports.clear();
+		godrayLastPos = controller.Position();
+		godrayDistance = 0.0;
+	}
+
+	void Engine::UpdateGodrayCapture(float dt, double updateMs, double renderMs, double endFrameMs)
 	{
 		constexpr size_t kViews = 2;   // 줌 없음 · 줌
 		const size_t shotCount = std::size(kGodrayDistances) * kViews;
@@ -2693,6 +2717,24 @@ namespace swc {
 			godrayPhase = 0;
 			godrayTime = 0.0;
 		};
+		// 프레임 시간 실측 시작(godrayStage 4) — 머리말을 쓰고 첫 장면에 세운다
+		auto beginMeasure = [this, &place]()
+		{
+			godrayBudgetText = std::wstring(L"갓레이 시험 프레임 시간 실측 (Engine.cpp kGodrayMeasure) — 방식 ") + kGodrayMethod +
+				L"\n렌더러: " + renderer.StatusText() + L"\n";
+			wchar_t head[400];
+			swprintf_s(head, L"화면 %u×%u · 수직 동기화 끔(Present(0, 0)) · RT %s · 피격 효과 없음 · 장면마다 세운 뒤 %.1f s 기다리고 %.0f s 측정"
+				L" · 달리기 = d%02d 줌 없음 자리에서 W + Shift · 카메라 %.0f°/s 회전, 예열 %.0f s · 측정 %.0f s\n",
+				renderer.Width(), renderer.Height(),
+				renderer.SupportsRaytracing() && renderer.GetRayTracingParams().enabled ? L"켬" : L"끔",
+				kGodraySettle, kGodrayMeasureTime, int(kGodrayDistances[std::size(kGodrayDistances) - 1]),
+				kFrameBudgetTurnRate * 180.0 / 3.14159265358979, kGodrayRunWarmup, kGodrayRunTime);
+			godrayBudgetText += head;
+			godrayStage = 4;
+			godrayShot = 0;
+			godrayMoving = false;
+			place();
+		};
 
 		if (godrayStage == 1)
 		{
@@ -2703,9 +2745,95 @@ namespace swc {
 				godrayWaitFrames = 1;
 				return;
 			}
+			if (!kGodrayTakeShots)
+			{
+				if (kGodrayMeasure) beginMeasure();
+				else { godrayStage = 3; godrayWaitFrames = 1; }
+				return;
+			}
 			godrayStage = 2;
 			godrayShot = 0;
 			place();
+			return;
+		}
+
+		// godrayStage == 4 — 프레임 시간: 장면마다 세우고 기다림(phase 0) → 잼(phase 1).
+		//  장면을 다 재면 d30 줌 없음 자리에서 달리기(godrayMoving) 한 번 → 파일을 쓰고 끝.
+		if (godrayStage == 4)
+		{
+			const double wait = godrayMoving ? kGodrayRunWarmup : kGodraySettle;
+			const double span = godrayMoving ? kGodrayRunTime : kGodrayMeasureTime;
+			if (godrayPhase == 0)
+			{
+				if (godrayTime < wait) return;
+				ResetGodrayMeasure();
+				godrayPhase = 1;
+				godrayTime = 0.0;
+				return;
+			}
+			godrayDistance += Length(controller.Position() - godrayLastPos);
+			godrayLastPos = controller.Position();
+			++godrayFrames;
+			const double dtMs = double(dt) * 1000.0;
+			godrayDtSum += dtMs;
+			godrayDtMax = (std::max)(godrayDtMax, dtMs);
+			godrayUpdateSum += updateMs;
+			godrayRenderSum += renderMs;
+			godrayEndSum += endFrameMs;
+			if (renderer.GpuTimeReportCount() != godrayReportMark)
+			{
+				godrayReportMark = renderer.GpuTimeReportCount();
+				if (godraySkipFirstReport) godraySkipFirstReport = false;
+				else godrayGpuReports.push_back(renderer.LastGpuTimeReport());
+			}
+			if (godrayTime < span) return;
+
+			const double n = godrayFrames > 0 ? double(godrayFrames) : 1.0;
+			wchar_t line[512];
+			if (godrayMoving)
+				swprintf_s(line, L"\n== 달리기 — 측정 %u 프레임 · 이동 %.0f m\n", godrayFrames, godrayDistance);
+			else
+				swprintf_s(line, L"\n== d%02d_%s · 서 있기 — 측정 %u 프레임\n",
+					int(kGodrayDistances[godrayShot / kViews]), godrayAiming ? L"줌" : L"줌없음", godrayFrames);
+			godrayBudgetText += line;
+			swprintf_s(line, L"CPU(ms): 프레임 간격 평균 %.3f (%.1f fps) / 최대 %.3f · 게임 갱신 평균 %.3f · 렌더 기록 평균 %.3f · "
+				L"EndFrame(Present + GPU 대기) 평균 %.3f\n",
+				godrayDtSum / n, godrayDtSum > 0.0 ? 1000.0 * n / godrayDtSum : 0.0, godrayDtMax,
+				godrayUpdateSum / n, godrayRenderSum / n, godrayEndSum / n);
+			godrayBudgetText += line;
+			for (const std::wstring& report : godrayGpuReports)
+				godrayBudgetText += report + L"\n";
+			Log(L"[갓레이 실측] %s · %s 끝 — %u 프레임", kGodrayMethod, godrayMoving ? L"달리기" : L"서 있기", godrayFrames);
+
+			if (godrayMoving)
+			{
+				godrayMoving = false;
+				input.SetForcedKey('W', false);
+				input.SetForcedKey(VK_SHIFT, false);
+				const std::wstring path = godrayFolder + L"frame_budget.txt";
+				FILE* file = nullptr;
+				if (_wfopen_s(&file, path.c_str(), L"w, ccs=UTF-8") == 0 && file)
+				{
+					fputws(godrayBudgetText.c_str(), file);
+					fclose(file);
+					Log(L"[갓레이 실측] 결과를 썼다 — %s", path.c_str());
+				}
+				else Log(L"[갓레이 실측] 결과 파일을 못 열었다 — %s", path.c_str());
+				godrayStage = 3;
+				godrayWaitFrames = 3;
+				return;
+			}
+			if (++godrayShot < shotCount)
+			{
+				place();
+				return;
+			}
+			godrayShot = shotCount - kViews;   // d30 줌 없음 자리
+			place();
+			godrayMoving = true;
+			camera.SetAiming(false);
+			input.SetForcedKey('W', true);
+			input.SetForcedKey(VK_SHIFT, true);
 			return;
 		}
 
@@ -2735,6 +2863,11 @@ namespace swc {
 		if (++godrayShot >= shotCount)
 		{
 			Log(L"[갓레이 촬영] 끝 — %s", godrayFolder.c_str());
+			if (kGodrayMeasure)
+			{
+				beginMeasure();
+				return;
+			}
 			godrayStage = 3;
 			godrayWaitFrames = 3;
 			return;

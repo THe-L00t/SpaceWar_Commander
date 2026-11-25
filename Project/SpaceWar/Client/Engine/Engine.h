@@ -140,9 +140,22 @@ namespace swc {
 		// ── 갓레이 비교 자동 촬영 (2026-11-25 갓레이 시험 브랜치, Engine.cpp kAutoGodrayCapture) ──
 		//  Verdant 에 들어가 L1 근처 나무가 가장 빽빽한 곳의 땅을 맞은 자리로 잡고, 거리마다 × 줌 없음 · 줌으로
 		//  플레이어를 세우고 → 맞은 곳을 화면 가운데에 두고 → 땅 피격 효과(먼지 + 연기)를 낸 뒤 → 화면을 PNG 로 쓴다. 끝나면 창을 닫는다.
-		void UpdateGodrayCapture(float dt);
+		//  (2026-11-25 «프레임 레이트 예산은 어떤지 실측도 해줘») 같은 자리 · 같은 장면에서 서 있기 · 달리기 프레임 시간을 재
+		//  godray_<방식>\frame_budget.txt 에 쓴다(kGodrayMeasure). 인자 = UpdateFrameBudget 와 같은 CPU 구간 시간.
+		void UpdateGodrayCapture(float dt, double updateMs, double renderMs, double endFrameMs);
+		void ResetGodrayMeasure();
 		bool PickGodraySpot();
-		int                       godrayStage = 0;          // 0 = 시작 전, 1 = 행성 들어가는 중 · 예열, 2 = 찍는 중, 3 = 끝
+		bool                      godrayMoving = false;     // 측정 «달리기» 중(UpdatePlayer 가 AimAt 대신 카메라를 돌린다)
+		uint32_t                  godrayFrames = 0;         // 이번 장면 측정 프레임 수
+		double                    godrayDtSum = 0.0, godrayDtMax = 0.0;
+		double                    godrayUpdateSum = 0.0, godrayRenderSum = 0.0, godrayEndSum = 0.0;
+		uint64_t                  godrayReportMark = 0;     // 마지막으로 본 GPU 보고 번호
+		bool                      godraySkipFirstReport = true;   // 측정 시작 뒤 첫 GPU 보고(2 초 창이 기다림에 걸침)는 버린다
+		std::vector<std::wstring> godrayGpuReports;         // 이번 장면 GPU 보고 줄
+		std::wstring              godrayBudgetText;         // frame_budget.txt 내용
+		Vec3d                     godrayLastPos;            // 달리기 이동 거리
+		double                    godrayDistance = 0.0;
+		int                       godrayStage = 0;          // 0 = 시작 전, 1 = 행성 들어가는 중 · 예열, 2 = 찍는 중, 3 = 끝, 4 = 프레임 시간 재는 중
 		size_t                    godrayShot = 0;           // 지금 찍는 장면 번호(거리 × 시점)
 		double                    godrayTime = 0.0;
 		int                       godrayPhase = 0;          // 장면 안: 0 = 세우고 기다림, 1 = 효과 낸 뒤 기다림, 2 = 찍기 요청 뒤 프레임 넘기기
