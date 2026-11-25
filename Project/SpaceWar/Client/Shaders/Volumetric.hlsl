@@ -1,6 +1,7 @@
 // ============================================================
 //  Volumetric.hlsl — [5b] 볼륨 안개 · 갓레이 (컴퓨트 cs_6_6 · 바인드리스 · 인라인 RayQuery, 2026-11-25 시험 브랜치)
 //
+//  ★ 이 브랜치(test/godray-mix) = ② 섞어 쓰기 — 해 가시도를 월드 겹에서 읽는다(SunVisibilityAt · CSWorldGridUpdate).
 //  사용자(2026-11-25): «테스트붙인 브랜치 두개를 현재 커밋에서 새로 파서 두 방식 각각 적용하고 렌더링 이미지 찍어줘»
 //    두 방식 = ① froxel 그대로(칸마다 해 레이) · ② 섞어 쓰기(1 m 월드 겹에서 해 가시도를 읽어 froxel 칸을 채움).
 //    이 파일 = 두 방식이 같이 쓰는 froxel 칸 · 줄 더하기 · 화면에 얹기. 해 가시도를 어디서 가져오나(SunVisibilityAt)만 다르다.
@@ -87,12 +88,74 @@ float3 AmbientAt(float3 P)
 }
 
 // ── 해 가시도(0 ~ 1) — 방식마다 다른 곳 ──
-//  ① froxel 그대로: 칸의 이 점에서 해 쪽 레이(본 TLAS — [4a] 와 같은 투과 · 알파 마스크 규칙) × 파티클 TLAS.
-float SunVisibilityAt(float3 P)
+//  해 쪽 레이 하나(본 TLAS — [4a] 와 같은 투과 · 알파 마스크 규칙) × 파티클 TLAS. 월드 겹 갱신이 쓴다.
+float TraceSunAt(float3 P)
 {
 	const float3 toSun = -gSunDir;
 	const float3 v = TraceSunVisibility(gScene, gRtMaterials, gRtInstances, gWrapSampler, P, toSun, gMaxDistance);
 	return dot(v, float3(0.2126, 0.7152, 0.0722)) * ParticleTransmittance(P, toSun, gMaxDistance);
+}
+
+//  ② 섞어 쓰기(2026-11-25 test/godray-mix): froxel 칸은 레이를 쏘지 않고 월드 겹(1 m → 4 m → 16 m, 지면에 맞춘 프로브 축 ·
+//    카메라 칸 가운데)을 삼선형으로 읽는다. 칸 값 = 칸 안 흔든 점들의 해 가시도를 시간으로 섞은 것(CSWorldGridUpdate).
+//    점이 1 m 겹 밖이면 4 m, 그 밖이면 16 m, 다 밖이면 해가 닿는다(1)고 본다.
+float SunVisibilityAt(float3 P)
+{
+	StructuredBuffer<float> grid = ResourceDescriptorHeap[gWorldGridSrv];
+	const float3 gp = float3(dot(P, gGridAxisX.xyz), dot(P, gGridAxisY.xyz), dot(P, gGridAxisZ.xyz));
+	[unroll]
+	for (uint l = 0; l < 3; ++l)
+	{
+		const float sp   = gGridSpacing[l];
+		const int3  dims = gGridDims[l].xyz;
+		const float3 g   = gp / sp - float3(gGridBase[l].xyz) - 0.5;   // 칸 가운데 = 정수
+		const int3  i0   = int3(floor(g));
+		if (any(i0 < 0) || any(i0 + 1 > dims - 1))
+			continue;
+		const float3 f = g - float3(i0);
+		const uint base = uint(gGridBase[l].w);
+		float v = 0.0;
+		[unroll]
+		for (uint c = 0; c < 8; ++c)
+		{
+			const int3 o = int3(c & 1, (c >> 1) & 1, (c >> 2) & 1);
+			const int3 q = i0 + o;
+			const float w = (o.x ? f.x : 1.0 - f.x) * (o.y ? f.y : 1.0 - f.y) * (o.z ? f.z : 1.0 - f.z);
+			v += grid[base + uint(q.x + dims.x * (q.y + dims.y * q.z))] * w;
+		}
+		return v;
+	}
+	return 1.0;
+}
+
+// ── ② 월드 겹 갱신 ──  스레드 하나 = 칸 하나. gGridDims[0].w = 1 이면 이번에 전부(겹이 옮겨졌을 때), 아니면 ¼(번호 % 4 == gWorldGridPhase).
+//  칸 안 흔든 점 4 곳에서 해 쪽 레이 → 평균 → 지난 값과 섞는다(전부 갱신이면 덮어쓴다).
+[numthreads(64, 1, 1)]
+void CSWorldGridUpdate(uint3 id : SV_DispatchThreadID)
+{
+	const uint total = uint(gGridBase[2].w) + uint(gGridDims[2].x * gGridDims[2].y * gGridDims[2].z);
+	const bool full = gGridDims[0].w != 0;
+	const uint cell = full ? id.x : id.x * 4 + gWorldGridPhase;
+	if (cell >= total) return;
+	const uint l = cell >= uint(gGridBase[2].w) ? 2u : (cell >= uint(gGridBase[1].w) ? 1u : 0u);
+	const int3 dims  = gGridDims[l].xyz;
+	const uint local = cell - uint(gGridBase[l].w);
+	const int3 c = int3(local % uint(dims.x), (local / uint(dims.x)) % uint(dims.y), local / uint(dims.x * dims.y));
+	float V = 0.0;
+	uint h = PcgHash(cell + PcgHash(gFrameIndex));
+	[unroll]
+	for (uint s = 0; s < 4; ++s)
+	{
+		const uint h1 = PcgHash(h), h2 = PcgHash(h1), h3 = PcgHash(h2);
+		h = h3;
+		const float3 r = float3(h1 >> 8, h2 >> 8, h3 >> 8) * (1.0 / 16777216.0);
+		const float3 g = (float3(gGridBase[l].xyz + c) + r) * gGridSpacing[l];   // 격자 좌표(m)
+		const float3 P = gGridAxisX.xyz * g.x + gGridAxisY.xyz * g.y + gGridAxisZ.xyz * g.z;
+		V += TraceSunAt(P);
+	}
+	V *= 0.25;
+	RWStructuredBuffer<float> grid = ResourceDescriptorHeap[gWorldGridUav];
+	grid[cell] = full ? V : lerp(grid[cell], V, 0.5);
 }
 
 // ── ① 칸 채우기 ──  칸마다: 흔든 점 하나 → (산란 빛, 소멸) · 해 가시도, 카메라가 그대로면 지난 값과 섞는다.

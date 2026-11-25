@@ -775,6 +775,8 @@ namespace swc {
 			BindlessFroxelScatterSrv0 = 86, BindlessFroxelScatterUav0 = 87, BindlessFroxelScatterSrv1 = 88, BindlessFroxelScatterUav1 = 89,
 			BindlessFroxelVisSrv0 = 90, BindlessFroxelVisUav0 = 91, BindlessFroxelVisSrv1 = 92, BindlessFroxelVisUav1 = 93,
 			BindlessFroxelIntegratedSrv = 94, BindlessFroxelIntegratedUav = 95,
+			// ② 섞어 쓰기(test/godray-mix) — 월드 겹 해 가시도(StructuredBuffer<float>, 1 m · 4 m · 16 m 겹을 이어 붙임)
+			BindlessWorldGridSrv = 96, BindlessWorldGridUav = 97,
 			// 앞 128칸을 프레임 자원 자리로 잡아 둔다(6단계에서 16 → 64, 10단계에서 → 128).
 			//  텍스처 · 메시 번호는 그 뒤부터 받으므로 이 값이 바뀌어도 셰이더는 영향이 없다(재질 표 · 인스턴스 표에 번호가 적힌다).
 			BindlessReserved = 128 };
@@ -1167,6 +1169,17 @@ namespace swc {
 		bool                        volumetricLive = false;
 		XMFLOAT4X4                  froxelPrevViewProj{};
 		XMFLOAT3                    froxelPrevSunDir{};
+		// ── ② 섞어 쓰기(test/godray-mix) — 월드 겹(지면에 맞춘 프로브 축 · 카메라 칸 가운데). 칸 = 해 가시도(흔든 점 4 곳 평균, 시간으로 섞기) ──
+		//  froxel 칸 채우기는 레이를 쏘지 않고 이 겹을 읽는다. 겹이 옮겨지면(카메라 칸 · 축이 바뀜) 그 프레임에 전부, 아니면 ¼ 씩 다시 잰다.
+		//  직접 큐에서 [5b] 칸 채우기 바로 앞에 돈다(시험 — 원래 생각은 비동기 큐 TLAS 빌드 뒤).
+		struct WorldGridLayer { float spacing; int dims[3]; };
+		static constexpr WorldGridLayer kWorldGrid[3] = { { 1.0f, { 64, 16, 64 } }, { 4.0f, { 32, 8, 32 } }, { 16.0f, { 32, 8, 32 } } };
+		static constexpr UINT kWorldGridCells = 64 * 16 * 64 + 32 * 8 * 32 * 2;   // 81,920
+		ComPtr<ID3D12PipelineState> worldGridUpdatePso;
+		ComPtr<ID3D12Resource>      worldGridBuffer;        // DEFAULT, float × kWorldGridCells (COMMON — 암묵 승격)
+		int                         worldGridBase[3][3] = {};
+		XMFLOAT3                    worldGridAxes[3] = {};
+		bool                        worldGridValid = false;
 		// ── 화면 촬영 (2026-11-25 갓레이 시험 브랜치 — Engine 자동 촬영) — EndFrame 이 백버퍼를 리드백해 PNG 로 쓴다 ──
 		std::wstring                screenshotRequest;
 		ComPtr<ID3D12Resource>      screenshotReadback;
@@ -3754,7 +3767,32 @@ namespace swc {
 				bool volumeOk =
 					createCompute(L"Volumetric.hlsl", L"CSFroxelFill", impl->froxelFillPso) &&
 					createCompute(L"Volumetric.hlsl", L"CSFroxelIntegrate", impl->froxelIntegratePso) &&
-					createCompute(L"Volumetric.hlsl", L"CSFogApply", impl->fogApplyPso);
+					createCompute(L"Volumetric.hlsl", L"CSFogApply", impl->fogApplyPso) &&
+					createCompute(L"Volumetric.hlsl", L"CSWorldGridUpdate", impl->worldGridUpdatePso);   // ② 섞어 쓰기
+				if (volumeOk)   // ② 월드 겹 버퍼 + SRV · UAV(바인드리스 96 · 97)
+				{
+					D3D12_HEAP_PROPERTIES heap = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+					D3D12_RESOURCE_DESC gridDesc = BufferDesc(UINT64(Impl::kWorldGridCells) * sizeof(float));
+					gridDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+					volumeOk = SUCCEEDED(impl->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &gridDesc,
+						D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&impl->worldGridBuffer)));
+					if (volumeOk)
+					{
+						D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+						srv.Format = DXGI_FORMAT_UNKNOWN;
+						srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+						srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+						srv.Buffer.NumElements = Impl::kWorldGridCells;
+						srv.Buffer.StructureByteStride = sizeof(float);
+						impl->device->CreateShaderResourceView(impl->worldGridBuffer.Get(), &srv, impl->BindlessCpu(Impl::BindlessWorldGridSrv));
+						D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+						uav.Format = DXGI_FORMAT_UNKNOWN;
+						uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+						uav.Buffer.NumElements = Impl::kWorldGridCells;
+						uav.Buffer.StructureByteStride = sizeof(float);
+						impl->device->CreateUnorderedAccessView(impl->worldGridBuffer.Get(), nullptr, &uav, impl->BindlessCpu(Impl::BindlessWorldGridUav));
+					}
+				}
 				auto create3D = [&](DXGI_FORMAT format, Impl::RenderTarget& out, uint32_t srvSlot, uint32_t uavSlot) -> bool
 				{
 					D3D12_RESOURCE_DESC desc = {};
@@ -5979,7 +6017,60 @@ namespace swc {
 			vc.historyBlend = Impl::kFogHistoryBlend;
 			vc.probeVolume = impl->probeVolume;
 			vc.probeVolumeFar = impl->probeVolumeFar;
+			// ② 섞어 쓰기 — 월드 겹: 축 = 지면에 맞춘 프로브 축(없으면 월드 축), 겹마다 맨 앞 칸 = 카메라 칸 − 칸 수 / 2(프로브 격자와 같은 놓기)
+			XMFLOAT3 axes[3] = { { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f } };
+			if (impl->probeAxesValid)
+				for (int a = 0; a < 3; ++a) axes[a] = impl->probeAxes[a];
+			bool gridMoved = !impl->worldGridValid || memcmp(axes, impl->worldGridAxes, sizeof(axes)) != 0;
+			int offset = 0;
+			for (int l = 0; l < 3; ++l)
+			{
+				const Impl::WorldGridLayer& layer = Impl::kWorldGrid[l];
+				int base[3];
+				for (int a = 0; a < 3; ++a)
+				{
+					const float coord = view.eyePosition.x * axes[a].x + view.eyePosition.y * axes[a].y + view.eyePosition.z * axes[a].z;
+					base[a] = int(std::floor(coord / layer.spacing)) - layer.dims[a] / 2;
+					gridMoved = gridMoved || base[a] != impl->worldGridBase[l][a];
+					impl->worldGridBase[l][a] = base[a];
+				}
+				vc.gridBase[l] = XMINT4(base[0], base[1], base[2], offset);
+				vc.gridDims[l] = XMINT4(layer.dims[0], layer.dims[1], layer.dims[2], 0);
+				offset += layer.dims[0] * layer.dims[1] * layer.dims[2];
+			}
+			for (int a = 0; a < 3; ++a) impl->worldGridAxes[a] = axes[a];
+			vc.gridDims[0].w = gridMoved ? 1 : 0;   // 1 = 이번에 전부 다시 잰다
+			vc.gridAxisX = XMFLOAT4(axes[0].x, axes[0].y, axes[0].z, 0.0f);
+			vc.gridAxisY = XMFLOAT4(axes[1].x, axes[1].y, axes[1].z, 0.0f);
+			vc.gridAxisZ = XMFLOAT4(axes[2].x, axes[2].y, axes[2].z, 0.0f);
+			vc.gridSpacing = XMFLOAT4(Impl::kWorldGrid[0].spacing, Impl::kWorldGrid[1].spacing, Impl::kWorldGrid[2].spacing, 0.0f);
+			vc.worldGridSrv = Impl::BindlessWorldGridSrv;
+			vc.worldGridUav = Impl::BindlessWorldGridUav;
+			vc.worldGridPhase = impl->frameCounter % 4u;
 			memcpy(impl->volumetricCBData, &vc, sizeof(vc));
+
+			// ② 월드 겹 갱신 — 버퍼는 COMMON 에서 UAV 로 암묵 승격, 끝나면 칸 채우기가 읽게 셰이더 읽기로
+			{
+				ID3D12DescriptorHeap* gridHeaps[] = { impl->bindlessHeap.Get() };
+				commandList->SetDescriptorHeaps(1, gridHeaps);
+				commandList->SetComputeRootSignature(impl->computeRootSig.Get());
+				commandList->SetComputeRootConstantBufferView(0, impl->volumetricCB->GetGPUVirtualAddress());
+				commandList->SetComputeRootShaderResourceView(1, impl->accel.TlasAddress());
+				commandList->SetComputeRootShaderResourceView(2, impl->rtMaterials->GetGPUVirtualAddress());
+				commandList->SetComputeRootShaderResourceView(3, impl->rtInstances->GetGPUVirtualAddress() +
+					UINT64(impl->frameIndex % AccelStructure::kFrameSlots) * Impl::MaxInstances * sizeof(RtInstanceGpu));
+				commandList->SetPipelineState(impl->worldGridUpdatePso.Get());
+				const UINT cells = gridMoved ? Impl::kWorldGridCells : Impl::kWorldGridCells / 4;
+				commandList->Dispatch((cells + 63) / 64, 1, 1);
+				D3D12_RESOURCE_BARRIER toRead = {};
+				toRead.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+				toRead.Transition.pResource = impl->worldGridBuffer.Get();
+				toRead.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+				toRead.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+				toRead.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+				commandList->ResourceBarrier(1, &toRead);
+				impl->worldGridValid = true;
+			}
 
 			impl->TransitionTargets({
 				{ &impl->froxelScatter[cur],  D3D12_RESOURCE_STATE_UNORDERED_ACCESS },
