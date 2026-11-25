@@ -179,6 +179,7 @@ xcopy /Y /D /I "$(ProjectDir)..\..\assets\ui\*.png" "$(OutDir)assets\ui\"</Comma
     <None Include="Shaders\ParticleCommon.hlsli" />
     <None Include="Shaders\ParticleRt.hlsli" />
     <None Include="Shaders\ParticleLight.hlsl" />
+    <None Include="Shaders\Volumetric.hlsl" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Shared\Shared.vcxproj">

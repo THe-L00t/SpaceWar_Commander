@@ -213,6 +213,18 @@ namespace
 	//  (처음 씬인 게임 맵은 어느 쪽이든 시작할 때 올라간다)
 	constexpr int    kFrameBudgetOnlyPlanet = -1;
 	constexpr double kFrameBudgetMoveWarmup = 2.0;                         // s — 달리기 시작 직후
+
+	// ── 갓레이 비교 자동 촬영 (2026-11-25 갓레이 시험 브랜치 — 사용자 «테스트붙인 브랜치 두개를 … 두 방식 각각 적용하고 렌더링 이미지 찍어줘») ──
+	//  true 로 빌드해 실행하면: Verdant(예시 행성 1)에 들어가 예열 → L1 근처 나무가 가장 빽빽한 곳의 땅 = 맞은 곳 →
+	//  거리(kGodrayDistances) × 줌 없음 · 줌마다 플레이어를 세우고, 맞은 곳을 화면 가운데에 두고, 땅 피격 효과(먼지 + 연기)를 내고,
+	//  kGodraySmokeAge 뒤 화면(1280 × 720, UI 포함 — 확대 없음)을 exe 옆 godray_<방식>\ 에 PNG 로 쓴다. 끝나면 창을 닫는다.
+	//  해 = 게임 규칙 그대로(바라보는 쪽 45° 상공, SunDirectionInFront) — 장면마다 같은 방향.
+	constexpr bool           kAutoGodrayCapture = true;
+	constexpr const wchar_t* kGodrayMethod = L"froxel";            // 결과 폴더 이름 — ① froxel 그대로
+	constexpr double         kGodrayDistances[] = { 3.0, 7.0, 15.0, 30.0 };   // 플레이어(몸통) → 맞은 곳(m)
+	constexpr double         kGodrayWarmup = 12.0;     // s — 들어간 뒤(오브젝트 고르기 · 업로드 · GI 수렴)
+	constexpr double         kGodraySettle = 2.5;      // s — 세운 뒤(카메라 · 줌 따라잡기 · 오브젝트 다시 고르기 · GI · 볼륨 섞기)
+	constexpr double         kGodraySmokeAge = 0.7;    // s — 피격 효과를 낸 뒤 찍을 때까지(연기가 퍼진 뒤 · 먼지는 거의 진 뒤)
 	constexpr double kFrameBudgetTurnRate   = 10.0 * 3.14159265358979 / 180.0;   // rad/s — 10°/s (11 m/s 면 반지름 약 63 m 원)
 
 	double Milliseconds(std::chrono::steady_clock::duration d)
@@ -1094,6 +1106,8 @@ namespace swc {
 			if (kAutoFrameBudget)
 				UpdateFrameBudget(dt, Milliseconds(renderStart - updateStart),
 					Milliseconds(renderEnd - renderStart) - lastEndFrameMs, lastEndFrameMs);
+			if (kAutoGodrayCapture)
+				UpdateGodrayCapture(dt);   // 2026-11-25 갓레이 시험 브랜치
 		}
 	}
 
@@ -1756,6 +1770,12 @@ namespace swc {
 		// 2026-11-17 자동 측정의 «움직이며» — 카메라를 일정하게 돌린다(이동 방향이 카메라를 따라 돌아 원을 그린다).
 		if (kAutoFrameBudget && budgetMoving)
 			camera.AddLook(float(kFrameBudgetTurnRate * double(dt)), 0.0f);
+		// 2026-11-25 갓레이 시험 브랜치 — 자동 촬영 중에는 줌 여부를 정하고 맞은 곳(연기 가운데 높이)을 화면 가운데에 둔다
+		if (kAutoGodrayCapture && godrayStage == 2)
+		{
+			camera.SetAiming(godrayAiming);
+			camera.AimAt(controller.Position(), controller.Up(), godrayHit + planet.Up(godrayHit) * 1.0);
+		}
 		controller.Update(dt, input, camera);
 		camera.SetSprinting(controller.IsSprinting());
 		camera.Update(dt, controller.Position(), controller.Up(), planet);
@@ -2557,6 +2577,169 @@ namespace swc {
 		fputws(budgetText.c_str(), file);
 		fclose(file);
 		Log(L"[측정] 결과를 썼다 — %s", path.c_str());
+	}
+
+	// ── 갓레이 비교 자동 촬영 (2026-11-25 갓레이 시험 브랜치, kAutoGodrayCapture) ─────────────────────
+	//  후보 = L1(스폰) 300 m 안 나무마다 × 접평면 16 방향: 맞은 곳 = 그 나무 줄기에서 카메라 쪽으로 3 m(수관 그늘 · 해는 앞 45° 위).
+	//  카메라 통로(맞은 곳 뒤 2 ~ 38 m)에 줄기 4 m · 덤불 2 m 안 것이 하나라도 있으면 뺀다(가지 · 잎이 카메라를 가리지 않게).
+	//  남은 후보 중 맞은 곳 12 m 안 나무가 가장 많은 것(그늘 · 빛줄기가 생길 나무가 많은 곳).
+	//  (첫 시험 — 가장 빽빽한 숲 한가운데는 화면이 거의 검고 3 m 에서 카메라가 가지 속에 들어갔다)
+	bool Engine::PickGodraySpot()
+	{
+		const PlanetDebugScene& target = sceneManager.DebugPlanet(activeDebugPlanet);
+		const std::vector<Shared::StaticObject>& objects = target.StaticObjects();
+		std::vector<char> kind(target.ObjectTypeCount(), 0);   // 1 = 나무, 2 = 덤불
+		for (size_t t = 0; t < kind.size(); ++t)
+		{
+			const std::wstring asset = target.ObjectAsset(t);
+			kind[t] = asset.find(L"Tree_") != std::wstring::npos ? 1 : (asset.find(L"Bush_") != std::wstring::npos ? 2 : 0);
+		}
+		const Vec3d spawnRel = spawnPosition - planet.center;
+		std::vector<Vec3d> trees, bushes;
+		for (const Shared::StaticObject& o : objects)
+		{
+			if (o.meshIndex >= kind.size() || !kind[o.meshIndex]) continue;
+			const Vec3d q{ double(o.position.x), double(o.position.y), double(o.position.z) };
+			if (Length(q - spawnRel) > 340.0) continue;
+			(kind[o.meshIndex] == 1 ? trees : bushes).push_back(q);
+		}
+		if (trees.size() < 8)
+		{
+			Log(L"[갓레이 촬영] 스폰 300 m 안 나무가 %zu 그루뿐 — 자리를 못 골랐다", trees.size());
+			return false;
+		}
+		auto blocked = [](const std::vector<Vec3d>& list, const Vec3d& hit, const Vec3d& f, const Vec3d& up, double clearance)
+		{
+			for (const Vec3d& q : list)
+			{
+				const Vec3d w = q - hit;
+				const double along = -Dot(w, f);   // 맞은 곳에서 뒤(플레이어 쪽)로 잰 거리
+				if (along < 2.0 || along > 38.0) continue;
+				const Vec3d side = w + f * along;
+				if (Length(side - up * Dot(side, up)) < clearance) return true;
+			}
+			return false;
+		};
+		int bestScore = -1;
+		Vec3d bestHit, bestForward;
+		for (const Vec3d& tree : trees)
+		{
+			if (Length(tree - spawnRel) > 300.0) continue;
+			const Vec3d up = Normalize(tree);
+			const Vec3d t1 = ProjectOntoPlane(std::fabs(up.y) < 0.9 ? Vec3d{ 0.0, 1.0, 0.0 } : Vec3d{ 1.0, 0.0, 0.0 }, up);
+			const Vec3d t2 = Cross(up, t1);
+			for (int a = 0; a < 16; ++a)
+			{
+				const double ang = 6.28318530718 * a / 16.0;
+				const Vec3d f = t1 * std::cos(ang) + t2 * std::sin(ang);   // 플레이어 → 맞은 곳(→ 나무)
+				const Vec3d hit = tree - f * 3.0;
+				int nearTrees = 0;   // (near 는 Windows 헤더 매크로라 못 쓴다)
+				for (const Vec3d& q : trees)
+					if (Length(q - hit) < 12.0) ++nearTrees;
+				if (nearTrees <= bestScore) continue;
+				if (blocked(trees, hit, f, up, 4.0) || blocked(bushes, hit, f, up, 2.0)) continue;
+				bestScore = nearTrees;
+				bestHit = hit;
+				bestForward = f;
+			}
+		}
+		if (bestScore < 0)
+		{
+			Log(L"[갓레이 촬영] 카메라 통로가 트인 자리가 없다");
+			return false;
+		}
+		const Vec3d world = planet.center + bestHit;
+		const Vec3d probe = Shared::kUsePlanarMap ? world : Normalize(world - planet.center);
+		godrayHit = planet.PositionAt(probe, planet.SurfaceHeight(probe));
+		const Vec3d up = planet.Up(godrayHit);
+		godrayForward = ProjectOntoPlane(bestForward, up);
+		Log(L"[갓레이 촬영] 맞은 곳 = 스폰에서 %.0f m · 12 m 안 나무 %d 그루", Length(bestHit - spawnRel), bestScore);
+		return true;
+	}
+
+	void Engine::UpdateGodrayCapture(float dt)
+	{
+		constexpr size_t kViews = 2;   // 줌 없음 · 줌
+		const size_t shotCount = std::size(kGodrayDistances) * kViews;
+		if (godrayStage == 0)
+		{
+			godrayFolder = ExeDirectory() + L"godray_" + kGodrayMethod + L"\\";
+			CreateDirectoryW(godrayFolder.c_str(), nullptr);
+			RequestDebugPlanet(0);   // Verdant
+			godrayStage = 1;
+			godrayTime = 0.0;
+			return;
+		}
+		if (godrayStage == 3)
+		{
+			if (--godrayWaitFrames <= 0) PostQuitMessage(0);
+			return;
+		}
+		if (!InDebugPlanet() || activeDebugPlanet != 0) return;
+		godrayTime += dt;
+
+		auto place = [this]()
+		{
+			const size_t di = godrayShot / kViews;
+			godrayAiming = (godrayShot % kViews) == 1;
+			const Vec3d up = planet.Up(godrayHit);
+			const Vec3d at = godrayHit - godrayForward * kGodrayDistances[di];
+			const Vec3d probe = Shared::kUsePlanarMap ? at : Normalize(at - planet.center);
+			particles.Clear();
+			controller.Spawn(planet.PositionAt(probe, Shared::kGroundOffset), godrayForward);
+			camera.SnapTo(controller.Position(), controller.Up(), godrayForward);
+			scene.SetLocalTransform(player, controller.WorldMatrix());
+			renderer.SetSunDirection(SunDirectionInFront(godrayForward, up));   // 장면마다 같은 해(맞은 곳의 위 기준)
+			godrayPhase = 0;
+			godrayTime = 0.0;
+		};
+
+		if (godrayStage == 1)
+		{
+			if (godrayTime < kGodrayWarmup) return;
+			if (!PickGodraySpot())
+			{
+				godrayStage = 3;
+				godrayWaitFrames = 1;
+				return;
+			}
+			godrayStage = 2;
+			godrayShot = 0;
+			place();
+			return;
+		}
+
+		// godrayStage == 2 — 장면 하나: 세우고 기다림 → 피격 효과 → 기다림 → 찍기 요청 → 두 프레임 넘김 → 다음 장면
+		if (godrayPhase == 0)
+		{
+			if (godrayTime < kGodraySettle) return;
+			const Vec3d up = planet.Up(godrayHit);
+			const XMFLOAT3& e = camera.EyePosition();
+			particles.EmitImpact(ParticleSystem::Surface::Ground, godrayHit, up, up, Vec3d{ double(e.x), double(e.y), double(e.z) });
+			godrayPhase = 1;
+			godrayTime = 0.0;
+			return;
+		}
+		if (godrayPhase == 1)
+		{
+			if (godrayTime < kGodraySmokeAge) return;
+			wchar_t name[64];
+			swprintf_s(name, L"d%02d_%s.png", int(kGodrayDistances[godrayShot / kViews]), godrayAiming ? L"줌" : L"줌없음");
+			renderer.RequestScreenshot(godrayFolder + name);
+			Log(L"[갓레이 촬영] %s · %s", kGodrayMethod, name);
+			godrayPhase = 2;
+			godrayWaitFrames = 2;
+			return;
+		}
+		if (--godrayWaitFrames > 0) return;
+		if (++godrayShot >= shotCount)
+		{
+			Log(L"[갓레이 촬영] 끝 — %s", godrayFolder.c_str());
+			godrayStage = 3;
+			godrayWaitFrames = 3;
+			return;
+		}
+		place();
 	}
 
 } // namespace swc

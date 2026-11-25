@@ -48,7 +48,16 @@ cbuffer ParticleCB : register(b0)
 	//  칸 수 = C++ kMaxParticleFlipbooks(InstanceData.h). ParticleSprite::flipbook − 1 이 칸 번호.
 	//  2026-11-24 8 → 128 (사용자 «먼지 전부, 연기 전부» — 층마다 여러 장, 69장 + 피)
 	uint4    gFlipbooks[PARTICLE_MAX_FLIPBOOKS];
+	// 2026-11-25 갓레이 시험 브랜치 — [5b] 볼륨(Volumetric.hlsl): 픽셀마다 해 가시도 · 앞 안개. gVolumetricEnabled = 0 이면 예전 그대로.
+	uint     gFroxelIntegratedSrv;  uint gFroxelVisSrv;  uint gVolumetricEnabled;  float gFroxelNear;
+	float    gFroxelFar;            float3 _padV;
 };
+
+// [5b] 볼륨의 연속 겹 좌표(0 ~ 64) — Volumetric.hlsl SliceDistance 의 역(지수 나눔)
+float FroxelSlice(float t)
+{
+	return log(clamp(t, gFroxelNear, gFroxelFar) / gFroxelNear) / log(gFroxelFar / gFroxelNear) * 64.0;
+}
 static const uint kNoTexture = 0xFFFFFFFFu;
 cbuffer DrawCB : register(b1)
 {
@@ -260,7 +269,14 @@ float4 PSParticle(VOut i) : SV_Target
 	if ((i.flags & kParticleLit) != 0)
 	{
 		// 2026-11-25 — 해 몫 × 해 가시도(그림자), 주변광 = GI 프로브(→ 하늘 조도) × AO
-		const float3 sunVisibility = i.light.rgb;
+		//  갓레이 시험 브랜치 — 볼륨이 돌았으면 해 가시도를 판 하나 값 대신 이 픽셀 자리의 볼륨 칸에서 읽는다(칸 가운데 = 겹 k + 0.5).
+		float3 sunVisibility = i.light.rgb;
+		if (gVolumetricEnabled != 0)
+		{
+			Texture3D<float> vis = ResourceDescriptorHeap[gFroxelVisSrv];
+			const float2 suv = i.pos.xy / float2(gWidth, gHeight);
+			sunVisibility = vis.SampleLevel(gClampSampler, float3(suv, FroxelSlice(length(i.rel)) / 64.0), 0).xxx;
+		}
 		const float  ao            = i.light.a;
 		const float3 P = gEyePos + i.rel;      // 월드 위치(프로브를 읽는 자리)
 		const float3 V = normalize(-i.rel);    // 눈 쪽
@@ -285,5 +301,16 @@ float4 PSParticle(VOut i) : SV_Target
 		}
 	}
 	const float a = saturate(i.color.a * shape * fade);
+	// 갓레이 시험 브랜치 — 눈과 이 파티클 사이의 안개(미리 곱한 알파: 색 × 남는 빛 + 빛 × a). 칸 k = 겹 k 끝(연속 겹 k + 1).
+	if (gVolumetricEnabled != 0)
+	{
+		Texture3D<float4> integrated = ResourceDescriptorHeap[gFroxelIntegratedSrv];
+		const float2 suv = i.pos.xy / float2(gWidth, gHeight);
+		const float t = length(i.rel);
+		float4 fog = float4(0.0, 0.0, 0.0, 1.0);
+		if (t > gFroxelNear)
+			fog = integrated.SampleLevel(gClampSampler, float3(suv, (FroxelSlice(t) - 0.5) / 64.0), 0);
+		return float4((rgb * fog.a + fog.rgb) * a, a);
+	}
 	return float4(rgb * a, a);
 }

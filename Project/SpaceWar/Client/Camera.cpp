@@ -72,6 +72,25 @@ namespace swc {
 		fov = kFov;
 	}
 
+	void Camera::AimAt(const Vec3d& torso, const Vec3d& upDirection, const Vec3d& point)
+	{
+		up = Normalize(upDirection);
+		const double wantShoulder = aiming ? kAimShoulder : kShoulder;
+		const double wantFocus = aiming ? kAimFocusHeight : kFocusHeight;
+		Vec3d f = ProjectOntoPlane(forward, up);
+		Vec3d d = f;
+		for (int k = 0; k < 30; ++k)   // 주시점이 forward(오른쪽 어깨)에 따라 움직여 몇 번 되풀이한다
+		{
+			const Vec3d focus = torso + up * wantFocus + Cross(up, f) * wantShoulder;
+			d = Normalize(point - focus);
+			f = ProjectOntoPlane(d, up);
+		}
+		forward = f;
+		pitch = float(std::asin(std::fmax(-1.0, std::fmin(1.0, -Dot(d, up)))));
+		if (pitch < kPitchMin) pitch = kPitchMin;
+		if (pitch > kPitchMax) pitch = kPitchMax;
+	}
+
 	void Camera::Update(float dt, const Vec3d& target, const Vec3d& upDirection, const Planet& planet)
 	{
 		up = Normalize(upDirection);
