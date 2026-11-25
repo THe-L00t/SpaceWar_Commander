@@ -220,7 +220,7 @@ namespace
 	//  kGodraySmokeAge 뒤 화면(1280 × 720, UI 포함 — 확대 없음)을 exe 옆 godray_<방식>\ 에 PNG 로 쓴다. 끝나면 창을 닫는다.
 	//  해 = 게임 규칙 그대로(바라보는 쪽 45° 상공, SunDirectionInFront) — 장면마다 같은 방향.
 	constexpr bool           kAutoGodrayCapture = true;
-	constexpr const wchar_t* kGodrayMethod = L"mix_pred";          // 결과 폴더 이름 — ② 섞어 쓰기 · 예측 조건(겹 칸마다 흔든 점 1 · 비동기 큐, 11-25)
+	constexpr const wchar_t* kGodrayMethod = L"mix";               // 결과 폴더 이름 — ② 섞어 쓰기(test/godray-mix)
 	constexpr double         kGodrayDistances[] = { 3.0, 7.0, 15.0, 30.0 };   // 플레이어(몸통) → 맞은 곳(m)
 	constexpr double         kGodrayWarmup = 12.0;     // s — 들어간 뒤(오브젝트 고르기 · 업로드 · GI 수렴)
 	constexpr double         kGodraySettle = 2.5;      // s — 세운 뒤(카메라 · 줌 따라잡기 · 오브젝트 다시 고르기 · GI · 볼륨 섞기)

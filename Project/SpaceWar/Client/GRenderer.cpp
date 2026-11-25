@@ -1162,7 +1162,7 @@ namespace swc {
 		RenderTarget                froxelVis[2];           // R16F 3D — 해 가시도(연기가 읽는다)
 		RenderTarget                froxelIntegrated;       // RGBA16F 3D — 겹 끝까지 더한 빛 · 남는 빛
 		ComPtr<ID3D12PipelineState> froxelFillPso, froxelIntegratePso, fogApplyPso;
-		ComPtr<ID3D12Resource>      volumetricCB;           // UPLOAD 2 KB — 0 = [5b], kWorldGridCBOffset = ② 겹 갱신(비동기 큐가 같은 프레임에 읽는다)
+		ComPtr<ID3D12Resource>      volumetricCB;           // UPLOAD 1 KB
 		uint8_t*                    volumetricCBData = nullptr;
 		UINT                        froxelCurrent = 0;      // 이번 프레임에 쓸 칸 · 해 가시도 번호(지난 것 = 1 − 이 값)
 		UINT                        froxelLive = 0;         // 이번 프레임에 [7b] 가 읽을 번호
@@ -1171,12 +1171,9 @@ namespace swc {
 		bool                        volumetricLive = false;
 		XMFLOAT4X4                  froxelPrevViewProj{};
 		XMFLOAT3                    froxelPrevSunDir{};
-		// ── ② 섞어 쓰기(test/godray-mix) — 월드 겹(지면에 맞춘 프로브 축 · 카메라 칸 가운데). 칸 = 해 가시도(흔든 점 평균, 시간으로 섞기) ──
+		// ── ② 섞어 쓰기(test/godray-mix) — 월드 겹(지면에 맞춘 프로브 축 · 카메라 칸 가운데). 칸 = 해 가시도(흔든 점 4 곳 평균, 시간으로 섞기) ──
 		//  froxel 칸 채우기는 레이를 쏘지 않고 이 겹을 읽는다. 겹이 옮겨지면(카메라 칸 · 축이 바뀜) 그 프레임에 전부, 아니면 ¼ 씩 다시 잰다.
-		//  ★ 11-25 예측 조건(사용자 «예측대로 코드 수정하면 퀄리티는 어떻게 변해? 수정해줘봐»): 칸마다 흔든 점 1(Volumetric.hlsl kGridSamples),
-		//    비동기 컴퓨트 큐에서 TLAS · 파티클 TLAS · [0b] 뒤에 돈다(RecordWorldGrid). 상수는 TLAS 제출 앞에서 정해(PrepareWorldGrid)
-		//    volumetricCB 의 kWorldGridCBOffset 자리에 쓰고, [5b] 칸 채우기가 같은 축 · 맨 앞 칸을 읽는다.
-		//    74cdd13 까지는 흔든 점 4 · 직접 큐 [5b] 칸 채우기 바로 앞.
+		//  직접 큐에서 [5b] 칸 채우기 바로 앞에 돈다(시험 — 원래 생각은 비동기 큐 TLAS 빌드 뒤).
 		struct WorldGridLayer { float spacing; int dims[3]; };
 		static constexpr WorldGridLayer kWorldGrid[3] = { { 1.0f, { 64, 16, 64 } }, { 4.0f, { 32, 8, 32 } }, { 16.0f, { 32, 8, 32 } } };
 		static constexpr UINT kWorldGridCells = 64 * 16 * 64 + 32 * 8 * 32 * 2;   // 81,920
@@ -1185,10 +1182,6 @@ namespace swc {
 		int                         worldGridBase[3][3] = {};
 		XMFLOAT3                    worldGridAxes[3] = {};
 		bool                        worldGridValid = false;
-		static constexpr UINT       kWorldGridCBOffset = 1024;   // volumetricCB 안 겹 갱신 상수 자리(0 = [5b], 256 정렬)
-		VolumetricConstants         worldGridCB{};          // 이번 프레임 겹 상수 — 겹 갱신과 [5b] 칸 채우기가 같은 값을 쓴다
-		bool                        worldGridLive = false;  // 이번 프레임에 겹 갱신을 넣었나(PrepareWorldGrid)
-		bool                        worldGridFull = false;  // 이번에 전부 다시 재나(겹이 옮겨짐)
 		// ── 화면 촬영 (2026-11-25 갓레이 시험 브랜치 — Engine 자동 촬영) — EndFrame 이 백버퍼를 리드백해 PNG 로 쓴다 ──
 		std::wstring                screenshotRequest;
 		ComPtr<ID3D12Resource>      screenshotReadback;
@@ -1756,84 +1749,6 @@ namespace swc {
 			}
 		}
 
-		// ── ② 월드 겹 상수 (test/godray-mix, 11-25 예측 조건) — TLAS 제출 앞에서 부른다 ──
-		//  축 = 지면에 맞춘 프로브 축(없으면 월드 축), 겹마다 맨 앞 칸 = 카메라 칸 − 칸 수 / 2(프로브 격자와 같은 놓기).
-		//  겹이 옮겨졌으면(카메라 칸 · 축이 바뀜) 이번에 전부, 아니면 ¼. [5b] 와 같은 조건에서만 넣는다.
-		void PrepareWorldGrid(const XMFLOAT3& eye)
-		{
-			worldGridLive = false;
-			if (!kVolumetricEnabled || !worldGridUpdatePso || !worldGridBuffer || !froxelFillPso || !volumetricCBData ||
-				!bindlessHeap || bindlessOverflow || debugMode != 0 || accel.InstanceCount() == 0)
-				return;
-			XMFLOAT3 axes[3] = { { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f } };
-			if (probeAxesValid)
-				for (int a = 0; a < 3; ++a) axes[a] = probeAxes[a];
-			bool moved = !worldGridValid || memcmp(axes, worldGridAxes, sizeof(axes)) != 0;
-			VolumetricConstants gc = {};
-			int offset = 0;
-			for (int l = 0; l < 3; ++l)
-			{
-				const WorldGridLayer& layer = kWorldGrid[l];
-				int base[3];
-				for (int a = 0; a < 3; ++a)
-				{
-					const float coord = eye.x * axes[a].x + eye.y * axes[a].y + eye.z * axes[a].z;
-					base[a] = int(std::floor(coord / layer.spacing)) - layer.dims[a] / 2;
-					moved = moved || base[a] != worldGridBase[l][a];
-					worldGridBase[l][a] = base[a];
-				}
-				gc.gridBase[l] = XMINT4(base[0], base[1], base[2], offset);
-				gc.gridDims[l] = XMINT4(layer.dims[0], layer.dims[1], layer.dims[2], 0);
-				offset += layer.dims[0] * layer.dims[1] * layer.dims[2];
-			}
-			for (int a = 0; a < 3; ++a) worldGridAxes[a] = axes[a];
-			gc.gridDims[0].w = moved ? 1 : 0;   // 1 = 이번에 전부 다시 잰다
-			gc.gridAxisX = XMFLOAT4(axes[0].x, axes[0].y, axes[0].z, 0.0f);
-			gc.gridAxisY = XMFLOAT4(axes[1].x, axes[1].y, axes[1].z, 0.0f);
-			gc.gridAxisZ = XMFLOAT4(axes[2].x, axes[2].y, axes[2].z, 0.0f);
-			gc.gridSpacing = XMFLOAT4(kWorldGrid[0].spacing, kWorldGrid[1].spacing, kWorldGrid[2].spacing, 0.0f);
-			gc.worldGridSrv = BindlessWorldGridSrv;
-			gc.worldGridUav = BindlessWorldGridUav;
-			gc.worldGridPhase = frameCounter % 4u;
-			gc.sunDir = sunDir;                 // 겹 갱신(TraceSunAt)이 읽는 나머지 — 해 방향 · 레이 길이 · 흔들기 씨앗
-			gc.maxDistance = kShadowMaxDistance;
-			gc.frameIndex = frameCounter;
-			memcpy(volumetricCBData + kWorldGridCBOffset, &gc, sizeof(gc));
-			worldGridCB = gc;
-			worldGridFull = moved;
-			worldGridLive = true;
-		}
-
-		// ── ② 월드 겹 갱신 기록 — 본 TLAS · 파티클 TLAS 빌드 · [0b] 뒤 같은 리스트로 (11-25 예측 조건) ──
-		//  directList = 비동기 큐를 못 써 직접 리스트에 넣을 때 — 같은 리스트 뒤 [5b] 가 읽으므로 셰이더 읽기로 바꿔 둔다
-		//  (비동기 큐면 리스트가 끝날 때 COMMON 으로 돌아가 [5b] 가 암묵 승격으로 읽는다 — [0b] 와 같은 규칙).
-		void RecordWorldGrid(ID3D12GraphicsCommandList4* cmd, bool directList)
-		{
-			if (!worldGridLive || !cmd) return;
-			ID3D12DescriptorHeap* heaps[] = { bindlessHeap.Get() };
-			cmd->SetDescriptorHeaps(1, heaps);
-			cmd->SetComputeRootSignature(computeRootSig.Get());
-			cmd->SetPipelineState(worldGridUpdatePso.Get());
-			cmd->SetComputeRootConstantBufferView(0, volumetricCB->GetGPUVirtualAddress() + kWorldGridCBOffset);
-			cmd->SetComputeRootShaderResourceView(1, accel.TlasAddress());
-			cmd->SetComputeRootShaderResourceView(2, rtMaterials->GetGPUVirtualAddress());
-			cmd->SetComputeRootShaderResourceView(3, rtInstances->GetGPUVirtualAddress() +
-				UINT64(frameIndex % AccelStructure::kFrameSlots) * MaxInstances * sizeof(RtInstanceGpu));
-			const UINT cells = worldGridFull ? kWorldGridCells : kWorldGridCells / 4;
-			cmd->Dispatch((cells + 63) / 64, 1, 1);
-			if (directList)
-			{
-				D3D12_RESOURCE_BARRIER toRead = {};
-				toRead.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-				toRead.Transition.pResource = worldGridBuffer.Get();
-				toRead.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-				toRead.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-				toRead.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-				cmd->ResourceBarrier(1, &toRead);
-			}
-			worldGridValid = true;
-		}
-
 		// ── [0] TLAS 빌드를 비동기 컴퓨트 큐로 보낸다 (2026-10-27 렌더 3단계) ──
 		//  인스턴스 디스크립터(UPLOAD)는 부르기 전에 이번 프레임 값으로 채워 둔다(ResetInstances · AddInstance).
 		//  실패하면 false — 부른 쪽이 직접 커맨드 리스트에서 빌드한다.
@@ -1853,7 +1768,6 @@ namespace swc {
 			accel.BuildTlas(computeList.Get());   // 빌드 + UAV 배리어(같은 컴퓨트 리스트 안)
 			RecordParticleAccel(computeList.Get());   // 2026-11-17 P5 — 파티클 BLAS · TLAS 도 같은 리스트 · 같은 asFence
 			RecordParticleLight(computeList.Get(), false);   // 2026-11-25 [0b] — 두 TLAS 를 읽어 파티클 빛(같은 asFence 뒤에 [7b] 가 읽는다)
-			RecordWorldGrid(computeList.Get(), false);       // 2026-11-25 ② 예측 조건 — 월드 겹 갱신(같은 asFence 뒤에 [5b] 가 읽는다)
 			if (FAILED(computeList->Close()))
 				return false;
 			ID3D12CommandList* lists[] = { computeList.Get() };
@@ -3919,7 +3833,7 @@ namespace swc {
 				if (volumeOk)
 				{
 					D3D12_HEAP_PROPERTIES upload = HeapProps(D3D12_HEAP_TYPE_UPLOAD);
-					const D3D12_RESOURCE_DESC cbDesc = BufferDesc(2048);   // 0 = [5b] 칸 채우기 · 줄 더하기 · 얹기, kWorldGridCBOffset(1024) = ② 겹 갱신
+					const D3D12_RESOURCE_DESC cbDesc = BufferDesc(1024);
 					D3D12_RANGE noRead = { 0, 0 };
 					volumeOk = SUCCEEDED(impl->device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &cbDesc,
 							D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&impl->volumetricCB))) &&
@@ -5486,7 +5400,6 @@ namespace swc {
 			impl->PrepareParticleAccel(packet.particles, particleCount);
 			// 2026-11-25 [0b] 파티클 빛 — 상수를 쓰고 넣을지 정한다(기록은 아래 TLAS 빌드 뒤 같은 리스트)
 			impl->PrepareParticleLight(view.up);
-			impl->PrepareWorldGrid(view.eyePosition);   // 2026-11-25 ② 예측 조건 — 겹 상수를 쓰고 넣을지 정한다(기록은 아래 같은 리스트)
 			// ★ 2026-10-27 렌더 3단계 — [0] 빌드는 비동기 컴퓨트 큐로. 직접 큐는 G-buffer 뒤(JoinAsyncTlasBuild)에서 기다린다.
 			//   컴퓨트 큐가 없거나 제출에 실패하면 예전처럼 이 직접 리스트에서 빌드한다.
 			if (!impl->asyncAs || !impl->SubmitTlasBuildAsync())
@@ -5494,7 +5407,6 @@ namespace swc {
 				impl->accel.BuildTlas(commandList);
 				impl->RecordParticleAccel(commandList);   // 2026-11-17 P5 — 직접 리스트에서도 본 TLAS 다음에
 				impl->RecordParticleLight(commandList, true);   // 2026-11-25 [0b] — 직접 리스트면 끝에 셰이더 읽기로 바꿔 둔다
-				impl->RecordWorldGrid(commandList, true);       // 2026-11-25 ② — 직접 리스트면 끝에 셰이더 읽기로 바꿔 둔다
 			}
 		}
 
@@ -6076,7 +5988,7 @@ namespace swc {
 		impl->MarkGpuTime(L"[5b] 볼륨");
 		impl->volumetricLive = false;
 		if (Impl::kVolumetricEnabled && rtActive && impl->froxelFillPso && impl->volumetricCBData && impl->bindlessHeap && !impl->bindlessOverflow &&
-			impl->debugMode == 0 && impl->accel.InstanceCount() > 0 && impl->worldGridLive)   // worldGridLive — ② 겹 갱신을 넣은 프레임만(같은 조건)
+			impl->debugMode == 0 && impl->accel.InstanceCount() > 0)
 		{
 			const UINT cur = impl->froxelCurrent, prev = cur ^ 1u;
 			const bool sameView = !impl->fogHistoryOff && impl->froxelHistoryValid &&
@@ -6107,20 +6019,60 @@ namespace swc {
 			vc.historyBlend = Impl::kFogHistoryBlend;
 			vc.probeVolume = impl->probeVolume;
 			vc.probeVolumeFar = impl->probeVolumeFar;
-			// ② 섞어 쓰기 — 월드 겹 상수(축 · 맨 앞 칸 · 칸 수)는 TLAS 제출 앞에서 정했다(PrepareWorldGrid). 겹 갱신은 이미
-			//  비동기 큐(또는 직접 리스트) TLAS 빌드 뒤에 넣었고, 직접 큐는 JoinAsyncTlasBuild 에서 그 펜스를 기다렸다.
-			const VolumetricConstants& gc = impl->worldGridCB;
+			// ② 섞어 쓰기 — 월드 겹: 축 = 지면에 맞춘 프로브 축(없으면 월드 축), 겹마다 맨 앞 칸 = 카메라 칸 − 칸 수 / 2(프로브 격자와 같은 놓기)
+			XMFLOAT3 axes[3] = { { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 1.0f } };
+			if (impl->probeAxesValid)
+				for (int a = 0; a < 3; ++a) axes[a] = impl->probeAxes[a];
+			bool gridMoved = !impl->worldGridValid || memcmp(axes, impl->worldGridAxes, sizeof(axes)) != 0;
+			int offset = 0;
 			for (int l = 0; l < 3; ++l)
 			{
-				vc.gridBase[l] = gc.gridBase[l];
-				vc.gridDims[l] = gc.gridDims[l];
+				const Impl::WorldGridLayer& layer = Impl::kWorldGrid[l];
+				int base[3];
+				for (int a = 0; a < 3; ++a)
+				{
+					const float coord = view.eyePosition.x * axes[a].x + view.eyePosition.y * axes[a].y + view.eyePosition.z * axes[a].z;
+					base[a] = int(std::floor(coord / layer.spacing)) - layer.dims[a] / 2;
+					gridMoved = gridMoved || base[a] != impl->worldGridBase[l][a];
+					impl->worldGridBase[l][a] = base[a];
+				}
+				vc.gridBase[l] = XMINT4(base[0], base[1], base[2], offset);
+				vc.gridDims[l] = XMINT4(layer.dims[0], layer.dims[1], layer.dims[2], 0);
+				offset += layer.dims[0] * layer.dims[1] * layer.dims[2];
 			}
-			vc.gridAxisX = gc.gridAxisX;  vc.gridAxisY = gc.gridAxisY;  vc.gridAxisZ = gc.gridAxisZ;
-			vc.gridSpacing = gc.gridSpacing;
-			vc.worldGridSrv = gc.worldGridSrv;
-			vc.worldGridUav = gc.worldGridUav;
-			vc.worldGridPhase = gc.worldGridPhase;
+			for (int a = 0; a < 3; ++a) impl->worldGridAxes[a] = axes[a];
+			vc.gridDims[0].w = gridMoved ? 1 : 0;   // 1 = 이번에 전부 다시 잰다
+			vc.gridAxisX = XMFLOAT4(axes[0].x, axes[0].y, axes[0].z, 0.0f);
+			vc.gridAxisY = XMFLOAT4(axes[1].x, axes[1].y, axes[1].z, 0.0f);
+			vc.gridAxisZ = XMFLOAT4(axes[2].x, axes[2].y, axes[2].z, 0.0f);
+			vc.gridSpacing = XMFLOAT4(Impl::kWorldGrid[0].spacing, Impl::kWorldGrid[1].spacing, Impl::kWorldGrid[2].spacing, 0.0f);
+			vc.worldGridSrv = Impl::BindlessWorldGridSrv;
+			vc.worldGridUav = Impl::BindlessWorldGridUav;
+			vc.worldGridPhase = impl->frameCounter % 4u;
 			memcpy(impl->volumetricCBData, &vc, sizeof(vc));
+
+			// ② 월드 겹 갱신 — 버퍼는 COMMON 에서 UAV 로 암묵 승격, 끝나면 칸 채우기가 읽게 셰이더 읽기로
+			{
+				ID3D12DescriptorHeap* gridHeaps[] = { impl->bindlessHeap.Get() };
+				commandList->SetDescriptorHeaps(1, gridHeaps);
+				commandList->SetComputeRootSignature(impl->computeRootSig.Get());
+				commandList->SetComputeRootConstantBufferView(0, impl->volumetricCB->GetGPUVirtualAddress());
+				commandList->SetComputeRootShaderResourceView(1, impl->accel.TlasAddress());
+				commandList->SetComputeRootShaderResourceView(2, impl->rtMaterials->GetGPUVirtualAddress());
+				commandList->SetComputeRootShaderResourceView(3, impl->rtInstances->GetGPUVirtualAddress() +
+					UINT64(impl->frameIndex % AccelStructure::kFrameSlots) * Impl::MaxInstances * sizeof(RtInstanceGpu));
+				commandList->SetPipelineState(impl->worldGridUpdatePso.Get());
+				const UINT cells = gridMoved ? Impl::kWorldGridCells : Impl::kWorldGridCells / 4;
+				commandList->Dispatch((cells + 63) / 64, 1, 1);
+				D3D12_RESOURCE_BARRIER toRead = {};
+				toRead.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+				toRead.Transition.pResource = impl->worldGridBuffer.Get();
+				toRead.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+				toRead.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+				toRead.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+				commandList->ResourceBarrier(1, &toRead);
+				impl->worldGridValid = true;
+			}
 
 			impl->TransitionTargets({
 				{ &impl->froxelScatter[cur],  D3D12_RESOURCE_STATE_UNORDERED_ACCESS },

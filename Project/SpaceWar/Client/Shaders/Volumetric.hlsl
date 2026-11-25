@@ -2,7 +2,6 @@
 //  Volumetric.hlsl — [5b] 볼륨 안개 · 갓레이 (컴퓨트 cs_6_6 · 바인드리스 · 인라인 RayQuery, 2026-11-25 시험 브랜치)
 //
 //  ★ 이 브랜치(test/godray-mix) = ② 섞어 쓰기 — 해 가시도를 월드 겹에서 읽는다(SunVisibilityAt · CSWorldGridUpdate).
-//    11-25 예측 조건: 겹 갱신은 칸마다 흔든 점 1(kGridSamples) · 비동기 컴퓨트 큐(TLAS 빌드 뒤). 칸 채우기 · 줄 더하기 · 얹기는 [5b] 직접 큐.
 //  사용자(2026-11-25): «테스트붙인 브랜치 두개를 현재 커밋에서 새로 파서 두 방식 각각 적용하고 렌더링 이미지 찍어줘»
 //    두 방식 = ① froxel 그대로(칸마다 해 레이) · ② 섞어 쓰기(1 m 월드 겹에서 해 가시도를 읽어 froxel 칸을 채움).
 //    이 파일 = 두 방식이 같이 쓰는 froxel 칸 · 줄 더하기 · 화면에 얹기. 해 가시도를 어디서 가져오나(SunVisibilityAt)만 다르다.
@@ -130,10 +129,7 @@ float SunVisibilityAt(float3 P)
 }
 
 // ── ② 월드 겹 갱신 ──  스레드 하나 = 칸 하나. gGridDims[0].w = 1 이면 이번에 전부(겹이 옮겨졌을 때), 아니면 ¼(번호 % 4 == gWorldGridPhase).
-//  칸 안 흔든 점 kGridSamples 곳에서 해 쪽 레이 → 평균 → 지난 값과 섞는다(전부 갱신이면 덮어쓴다).
-//  ★ 2026-11-25 예측 조건(사용자 «예측대로 코드 수정하면 퀄리티는 어떻게 변해?»): 칸마다 흔든 점 1 = 해 레이 1 + 파티클 TLAS 레이 1.
-//    74cdd13 까지는 4(레이 8). 비동기 컴퓨트 큐 TLAS 빌드 뒤에서 돈다(GRenderer.cpp RecordWorldGrid).
-static const uint kGridSamples = 1;
+//  칸 안 흔든 점 4 곳에서 해 쪽 레이 → 평균 → 지난 값과 섞는다(전부 갱신이면 덮어쓴다).
 [numthreads(64, 1, 1)]
 void CSWorldGridUpdate(uint3 id : SV_DispatchThreadID)
 {
@@ -148,7 +144,7 @@ void CSWorldGridUpdate(uint3 id : SV_DispatchThreadID)
 	float V = 0.0;
 	uint h = PcgHash(cell + PcgHash(gFrameIndex));
 	[unroll]
-	for (uint s = 0; s < kGridSamples; ++s)
+	for (uint s = 0; s < 4; ++s)
 	{
 		const uint h1 = PcgHash(h), h2 = PcgHash(h1), h3 = PcgHash(h2);
 		h = h3;
@@ -157,7 +153,7 @@ void CSWorldGridUpdate(uint3 id : SV_DispatchThreadID)
 		const float3 P = gGridAxisX.xyz * g.x + gGridAxisY.xyz * g.y + gGridAxisZ.xyz * g.z;
 		V += TraceSunAt(P);
 	}
-	V *= 1.0 / float(kGridSamples);
+	V *= 0.25;
 	RWStructuredBuffer<float> grid = ResourceDescriptorHeap[gWorldGridUav];
 	grid[cell] = full ? V : lerp(grid[cell], V, 0.5);
 }
