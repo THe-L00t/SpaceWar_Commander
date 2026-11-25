@@ -86,6 +86,8 @@ namespace swc {
 		const RayTracingParams& GetRayTracingParams() const;
 
 		void SetSunDirection(const DirectX::XMFLOAT3&);
+		// 2026-11-25 갓레이 시험 브랜치 — 다음 EndFrame 의 화면(백버퍼, UI 포함)을 PNG 로 쓴다(Engine 자동 촬영).
+		void RequestScreenshot(const std::wstring& path);
 		void SetDebugMode(uint32_t);
 		uint32_t DebugMode() const;
 		const RenderStats& Stats() const;

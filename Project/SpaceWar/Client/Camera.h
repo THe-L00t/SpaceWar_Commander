@@ -17,6 +17,9 @@ namespace swc {
 
 		void AddLook(float yawDelta, float pitchDelta);
 		void SnapTo(const Vec3d& target, const Vec3d& up, const Vec3d& forwardHint);
+		// 2026-11-25 갓레이 비교 자동 촬영 — 몸통 중심이 torso 일 때 point 가 화면 가운데에 오게 forward · pitch 를 맞춘다
+		//  (화면 가운데 레이 = 눈 → 주시점, 주시점 = 몸통 + 위 × 주시점 높이 + 오른쪽 × 어깨 — 지금 조준 상태의 목표 값으로).
+		void AimAt(const Vec3d& torso, const Vec3d& up, const Vec3d& point);
 		void Update(float, const Vec3d& target, const Vec3d& up, const Planet&);
 
 		bool  Aiming() const { return aiming; }

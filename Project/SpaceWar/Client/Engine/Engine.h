@@ -137,6 +137,23 @@ namespace swc {
 		Vec3d                     budgetLastPos;            // 거리 재기용 앞 프레임 위치
 		uint32_t                  budgetRestreams = 0;      // 측정 구간에 오브젝트를 다시 고른 횟수(UpdateDebugPlanetObjects)
 
+		// ── 갓레이 비교 자동 촬영 (2026-11-25 갓레이 시험 브랜치, Engine.cpp kAutoGodrayCapture) ──
+		//  Verdant 에 들어가 L1 근처 나무가 가장 빽빽한 곳의 땅을 맞은 자리로 잡고, 거리마다 × 줌 없음 · 줌으로
+		//  플레이어를 세우고 → 맞은 곳을 화면 가운데에 두고 → 땅 피격 효과(먼지 + 연기)를 낸 뒤 → 화면을 PNG 로 쓴다. 끝나면 창을 닫는다.
+		void UpdateGodrayCapture(float dt);
+		bool PickGodraySpot();
+		int                       godrayStage = 0;          // 0 = 시작 전, 1 = 행성 들어가는 중 · 예열, 2 = 찍는 중, 3 = 끝
+		size_t                    godrayShot = 0;           // 지금 찍는 장면 번호(거리 × 시점)
+		double                    godrayTime = 0.0;
+		int                       godrayPhase = 0;          // 장면 안: 0 = 세우고 기다림, 1 = 효과 낸 뒤 기다림, 2 = 찍기 요청 뒤 프레임 넘기기
+		int                       godrayWaitFrames = 0;     // 찍기 요청 뒤 남은 프레임(EndFrame 이 쓰기 전에 다음 장면으로 옮기지 않게)
+		bool                      godraySmoke = false;      // 이번 장면에 피격 효과를 냈나
+		bool                      godrayAiming = false;     // 이번 장면이 줌(조준)인가
+		Vec3d                     godrayHit;                // 맞은 곳(월드, 땅 위)
+		Vec3d                     godrayForward;            // 플레이어 → 맞은 곳(접평면)
+		Vec3d                     godrayTorso;              // 이번 장면 몸통 중심
+		std::wstring              godrayFolder;             // exe 옆 결과 폴더
+
 		HWND hwnd = nullptr;
 
 		// ── 명세 1절 «전체 구조» ────────────────────────────────

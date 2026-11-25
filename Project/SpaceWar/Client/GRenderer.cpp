@@ -14,6 +14,9 @@
 #include <array>
 #include <initializer_list>
 #include <utility>
+#include <vector>
+#include <wincodec.h>   // 2026-11-25 갓레이 시험 브랜치 — 화면 촬영 PNG(WIC)
+#pragma comment(lib, "windowscodecs.lib")
 
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -468,9 +471,35 @@ namespace swc {
 		// 2026-11-23 플립북 표 — 칸마다 (색 바인드리스 번호, 노멀 바인드리스 번호, 열 | 행 << 16, 프레임 수).
 		//  번호 0xFFFFFFFF = 없음. ParticleSprite::flipbook − 1 이 칸 번호(FramePacket::particleFlipbooks 순서).
 		XMUINT4    flipbooks[kMaxParticleFlipbooks];
+		// 2026-11-25 갓레이 시험 브랜치 — [5b] 볼륨(해 가시도 · 앞 안개)을 픽셀마다 읽는다
+		uint32_t   froxelIntegratedSrv, froxelVisSrv, volumetricEnabled;  float froxelNear;
+		float      froxelFar;  float padV[3];
 	};
-	static_assert(sizeof(ParticleConstants) == 224 + 16 + 2 * sizeof(ProbeVolumeGpu) + 16 * kMaxParticleFlipbooks,
-		"ParticleCB 는 224 + 2026-11-25 프로브 272 + 플립북 표 바이트");
+	static_assert(sizeof(ParticleConstants) == 224 + 16 + 2 * sizeof(ProbeVolumeGpu) + 16 * kMaxParticleFlipbooks + 32,
+		"ParticleCB 는 224 + 2026-11-25 프로브 272 + 플립북 표 + 볼륨 32 바이트");
+
+	// Volumetric.hlsl 의 VolumetricCB 와 같은 순서 · 크기 (2026-11-25 갓레이 시험 브랜치, [5b] 볼륨 안개)
+	struct VolumetricConstants
+	{
+		XMFLOAT4X4 invViewProj;                                  // 카메라 기준 역행렬(라이팅과 같은 값)
+		XMFLOAT3   eyePos;          float nearDist;
+		XMFLOAT3   sunDir;          float farDist;
+		XMFLOAT3   sunIlluminance;  float extinction;
+		XMFLOAT3   planetUp;        float albedo;
+		float      phaseG;          float ambientScale;  uint32_t frameIndex;  uint32_t historyValid;
+		uint32_t   width, height, depthSrv, hdrUav;
+		uint32_t   scatterUav, scatterHistorySrv, scatterSrv, integratedUav;
+		uint32_t   integratedSrv, visUav, visHistorySrv, skyIrradianceSrv;
+		uint32_t   probeIrradianceSrv, probeDistanceSrv, probeStateSrv, worldGridSrv;
+		float      maxDistance;     float historyBlend;  uint32_t worldGridUav;  uint32_t worldGridPhase;
+		ProbeVolumeGpu probeVolume;
+		ProbeVolumeGpu probeVolumeFar;
+		XMFLOAT4   gridAxisX, gridAxisY, gridAxisZ;              // ② 섞어 쓰기 브랜치만 쓴다
+		XMINT4     gridBase[3];
+		XMINT4     gridDims[3];
+		XMFLOAT4   gridSpacing;
+	};
+	static_assert(sizeof(VolumetricConstants) == 640, "VolumetricCB 는 640바이트");
 
 	// ParticleLight.hlsl 의 ParticleLightCB 와 같은 순서 · 크기 (2026-11-25, [0b] 파티클 빛 — 해 가시도 · AO)
 	struct ParticleLightConstants
@@ -742,6 +771,10 @@ namespace swc {
 			BindlessParticleSrv = 84,                                           // 파티클 배열 (StructuredBuffer<ParticleSprite>)
 			// 2026-11-25 — [0b] 파티클 빛 결과 (RWStructuredBuffer<float4>, 슬롯 2벌 전체 — 슬롯은 상수 firstOutput 으로 고른다)
 			BindlessParticleLightUav = 85,
+			// 2026-11-25 갓레이 시험 브랜치 — [5b] 볼륨(Volumetric.hlsl). 칸 · 해 가시도는 2벌(지난 프레임 = 섞기 이력)
+			BindlessFroxelScatterSrv0 = 86, BindlessFroxelScatterUav0 = 87, BindlessFroxelScatterSrv1 = 88, BindlessFroxelScatterUav1 = 89,
+			BindlessFroxelVisSrv0 = 90, BindlessFroxelVisUav0 = 91, BindlessFroxelVisSrv1 = 92, BindlessFroxelVisUav1 = 93,
+			BindlessFroxelIntegratedSrv = 94, BindlessFroxelIntegratedUav = 95,
 			// 앞 128칸을 프레임 자원 자리로 잡아 둔다(6단계에서 16 → 64, 10단계에서 → 128).
 			//  텍스처 · 메시 번호는 그 뒤부터 받으므로 이 값이 바뀌어도 셰이더는 영향이 없다(재질 표 · 인스턴스 표에 번호가 적힌다).
 			BindlessReserved = 128 };
@@ -1111,6 +1144,33 @@ namespace swc {
 		ComPtr<ID3D12Resource>      particleLightCB;        // UPLOAD, 슬롯 2벌 × 256 B
 		uint8_t*                    particleLightCBData = nullptr;
 		bool                        particleLightLive = false;   // 이번 프레임에 빛 패스를 넣었나([7b] 가 t1 을 읽을지)
+		// ── [5b] 볼륨 안개 · 갓레이 (2026-11-25 갓레이 시험 브랜치, Volumetric.hlsl) ──
+		//  froxel = 화면 160 × 90 타일 × 깊이 64 겹(kFroxelNear ~ kFroxelFar 지수). [5] 라이팅 뒤 · [7] 반투명 앞, 직접 큐.
+		//  칸 채우기(해 가시도 + 산란 빛) → 줄 더하기 → HDR 에 얹기. [7b] 파티클이 해 가시도 · 앞 안개를 픽셀마다 읽는다.
+		//  카메라 · 해가 지난 프레임과 같으면 칸을 지난 값과 섞는다(kFogHistoryBlend — 시험용, 재투영 없음).
+		static constexpr UINT  kFroxelX = 160, kFroxelY = 90, kFroxelZ = 64;   // Volumetric.hlsl kFX · kFY · kFZ
+		static constexpr float kFroxelNear = 0.5f, kFroxelFar = 100.0f;      // 안개를 더하는 거리(m)
+		static constexpr float kFogExtinction = 0.02f;     // 안개 소멸 계수(1/m) [시험값 — 50 m 에서 남는 빛 37 %. 첫 시험 0.012 는 빛줄기가 거의 안 보였다]
+		static constexpr float kFogAlbedo = 0.9f;
+		static constexpr float kFogPhaseG = 0.6f;          // 앞쪽 산란(Henyey–Greenstein) [시험값]
+		static constexpr float kFogAmbientScale = 1.0f;    // 안개가 받는 주변광 = GI 프로브(위쪽) × 이 값
+		static constexpr float kFogHistoryBlend = 0.08f;   // 이번 프레임 몫(카메라가 그대로일 때)
+		RenderTarget                froxelScatter[2];       // RGBA16F 3D — rgb 산란 빛 · a 소멸 계수
+		RenderTarget                froxelVis[2];           // R16F 3D — 해 가시도(연기가 읽는다)
+		RenderTarget                froxelIntegrated;       // RGBA16F 3D — 겹 끝까지 더한 빛 · 남는 빛
+		ComPtr<ID3D12PipelineState> froxelFillPso, froxelIntegratePso, fogApplyPso;
+		ComPtr<ID3D12Resource>      volumetricCB;           // UPLOAD 1 KB
+		uint8_t*                    volumetricCBData = nullptr;
+		UINT                        froxelCurrent = 0;      // 이번 프레임에 쓸 칸 · 해 가시도 번호(지난 것 = 1 − 이 값)
+		UINT                        froxelLive = 0;         // 이번 프레임에 [7b] 가 읽을 번호
+		bool                        froxelHistoryValid = false;
+		bool                        volumetricLive = false;
+		XMFLOAT4X4                  froxelPrevViewProj{};
+		XMFLOAT3                    froxelPrevSunDir{};
+		// ── 화면 촬영 (2026-11-25 갓레이 시험 브랜치 — Engine 자동 촬영) — EndFrame 이 백버퍼를 리드백해 PNG 로 쓴다 ──
+		std::wstring                screenshotRequest;
+		ComPtr<ID3D12Resource>      screenshotReadback;
+		D3D12_PLACED_SUBRESOURCE_FOOTPRINT screenshotLayout{};
 		// ── [8] 후처리 (2026-10-27 렌더 10단계, PostProcess.hlsl · Tonemap.hlsl PSTonemap) ──
 		//  블룸(Jimenez 2014) → 자동 노출(휘도 히스토그램, UE 기본값) → ACES 근사 톤 곡선(설계 문서 6.7) → sRGB.
 		//  디버그 뷰(0 이 아님)와 바인드리스가 없는 장치는 예전 «0~1 자르기» 톤맵을 쓴다(값을 숫자 그대로 보려고).
@@ -3689,6 +3749,68 @@ namespace swc {
 					impl->particleLightPso.Reset();
 					OutputDebugStringW(L"[GRenderer] [0b] 파티클 빛 파이프라인 생성 실패 — 파티클은 그림자 · AO 없이\n");
 				}
+
+				// 2026-11-25 갓레이 시험 브랜치 — [5b] 볼륨 안개 (Volumetric.hlsl 세 진입점 + 3D 텍스처 5장 + 상수 1 KB)
+				bool volumeOk =
+					createCompute(L"Volumetric.hlsl", L"CSFroxelFill", impl->froxelFillPso) &&
+					createCompute(L"Volumetric.hlsl", L"CSFroxelIntegrate", impl->froxelIntegratePso) &&
+					createCompute(L"Volumetric.hlsl", L"CSFogApply", impl->fogApplyPso);
+				auto create3D = [&](DXGI_FORMAT format, Impl::RenderTarget& out, uint32_t srvSlot, uint32_t uavSlot) -> bool
+				{
+					D3D12_RESOURCE_DESC desc = {};
+					desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+					desc.Width = Impl::kFroxelX;
+					desc.Height = Impl::kFroxelY;
+					desc.DepthOrArraySize = UINT16(Impl::kFroxelZ);
+					desc.MipLevels = 1;
+					desc.Format = format;
+					desc.SampleDesc.Count = 1;
+					desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+					D3D12_HEAP_PROPERTIES heap = HeapProps(D3D12_HEAP_TYPE_DEFAULT);
+					if (FAILED(impl->device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+							D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out.resource))))
+						return false;
+					out.state = D3D12_RESOURCE_STATE_COMMON;
+					D3D12_SHADER_RESOURCE_VIEW_DESC srv = {};
+					srv.Format = format;
+					srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+					srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+					srv.Texture3D.MipLevels = 1;
+					impl->device->CreateShaderResourceView(out.resource.Get(), &srv, impl->BindlessCpu(srvSlot));
+					D3D12_UNORDERED_ACCESS_VIEW_DESC uav = {};
+					uav.Format = format;
+					uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+					uav.Texture3D.WSize = Impl::kFroxelZ;
+					impl->device->CreateUnorderedAccessView(out.resource.Get(), nullptr, &uav, impl->BindlessCpu(uavSlot));
+					return true;
+				};
+				volumeOk = volumeOk &&
+					create3D(DXGI_FORMAT_R16G16B16A16_FLOAT, impl->froxelScatter[0], Impl::BindlessFroxelScatterSrv0, Impl::BindlessFroxelScatterUav0) &&
+					create3D(DXGI_FORMAT_R16G16B16A16_FLOAT, impl->froxelScatter[1], Impl::BindlessFroxelScatterSrv1, Impl::BindlessFroxelScatterUav1) &&
+					create3D(DXGI_FORMAT_R16_FLOAT, impl->froxelVis[0], Impl::BindlessFroxelVisSrv0, Impl::BindlessFroxelVisUav0) &&
+					create3D(DXGI_FORMAT_R16_FLOAT, impl->froxelVis[1], Impl::BindlessFroxelVisSrv1, Impl::BindlessFroxelVisUav1) &&
+					create3D(DXGI_FORMAT_R16G16B16A16_FLOAT, impl->froxelIntegrated, Impl::BindlessFroxelIntegratedSrv, Impl::BindlessFroxelIntegratedUav);
+				if (volumeOk)
+				{
+					D3D12_HEAP_PROPERTIES upload = HeapProps(D3D12_HEAP_TYPE_UPLOAD);
+					const D3D12_RESOURCE_DESC cbDesc = BufferDesc(1024);
+					D3D12_RANGE noRead = { 0, 0 };
+					volumeOk = SUCCEEDED(impl->device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &cbDesc,
+							D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&impl->volumetricCB))) &&
+						SUCCEEDED(impl->volumetricCB->Map(0, &noRead, reinterpret_cast<void**>(&impl->volumetricCBData)));
+				}
+				if (!volumeOk)
+				{
+					impl->froxelFillPso.Reset();
+					impl->froxelIntegratePso.Reset();
+					impl->fogApplyPso.Reset();
+					impl->volumetricCBData = nullptr;
+					OutputDebugStringW(L"[GRenderer] [5b] 볼륨 안개 생성 실패 — 안개 · 갓레이 없이\n");
+				}
+				else
+				{
+					OutputDebugStringW(L"[GRenderer] [5b] 볼륨 안개 준비 (froxel 160 x 90 x 64)\n");
+				}
 			}
 
 			// [2] AO — 세 진입점 (AO.hlsl). RT 가 없는 장치는 RayQuery 를 빼고 컴파일한다(순수 SSAO).
@@ -5820,6 +5942,90 @@ namespace swc {
 		commandList->SetComputeRootDescriptorTable(1, impl->TargetGpu(Impl::SlotGBuffer));
 		commandList->Dispatch(groupsX, groupsY, 1);
 
+		// ── [5b] 볼륨 안개 · 갓레이 (2026-11-25 갓레이 시험 브랜치, Volumetric.hlsl) ──
+		//  ① 칸 채우기(해 가시도 · 산란 빛, 카메라 · 해가 그대로면 지난 칸과 섞기) → ② 줄 더하기 → ③ HDR 에 얹기.
+		//  [7b] 파티클이 ① 의 해 가시도 · ② 의 앞 안개를 읽는다(아래 [7b] 에서 읽기 상태로).
+		impl->MarkGpuTime(L"[5b] 볼륨");
+		impl->volumetricLive = false;
+		if (rtActive && impl->froxelFillPso && impl->volumetricCBData && impl->bindlessHeap && !impl->bindlessOverflow &&
+			impl->debugMode == 0 && impl->accel.InstanceCount() > 0)
+		{
+			const UINT cur = impl->froxelCurrent, prev = cur ^ 1u;
+			const bool sameView = impl->froxelHistoryValid &&
+				memcmp(&impl->froxelPrevViewProj, &view.viewProj, sizeof(XMFLOAT4X4)) == 0 &&
+				memcmp(&impl->froxelPrevSunDir, &impl->sunDir, sizeof(XMFLOAT3)) == 0;
+			VolumetricConstants vc = {};
+			XMStoreFloat4x4(&vc.invViewProj, invViewProj);
+			vc.eyePos = view.eyePosition;           vc.nearDist = Impl::kFroxelNear;
+			vc.sunDir = impl->sunDir;               vc.farDist = Impl::kFroxelFar;
+			vc.sunIlluminance = impl->sunIlluminance; vc.extinction = Impl::kFogExtinction;
+			vc.planetUp = view.up;                  vc.albedo = Impl::kFogAlbedo;
+			vc.phaseG = Impl::kFogPhaseG;           vc.ambientScale = Impl::kFogAmbientScale;
+			vc.frameIndex = impl->frameCounter;     vc.historyValid = sameView ? 1u : 0u;
+			vc.width = impl->width;                 vc.height = impl->height;
+			vc.depthSrv = Impl::BindlessDepth;      vc.hdrUav = Impl::BindlessHdrUav;
+			vc.scatterUav = cur ? Impl::BindlessFroxelScatterUav1 : Impl::BindlessFroxelScatterUav0;
+			vc.scatterHistorySrv = prev ? Impl::BindlessFroxelScatterSrv1 : Impl::BindlessFroxelScatterSrv0;
+			vc.scatterSrv = cur ? Impl::BindlessFroxelScatterSrv1 : Impl::BindlessFroxelScatterSrv0;
+			vc.integratedUav = Impl::BindlessFroxelIntegratedUav;
+			vc.integratedSrv = Impl::BindlessFroxelIntegratedSrv;
+			vc.visUav = cur ? Impl::BindlessFroxelVisUav1 : Impl::BindlessFroxelVisUav0;
+			vc.visHistorySrv = prev ? Impl::BindlessFroxelVisSrv1 : Impl::BindlessFroxelVisSrv0;
+			vc.skyIrradianceSrv = Impl::BindlessSkyIrradianceSrv;
+			vc.probeIrradianceSrv = Impl::BindlessProbeIrradianceSrv;
+			vc.probeDistanceSrv = Impl::BindlessProbeDistanceSrv;
+			vc.probeStateSrv = Impl::BindlessProbeStateSrv;
+			vc.maxDistance = Impl::kShadowMaxDistance;
+			vc.historyBlend = Impl::kFogHistoryBlend;
+			vc.probeVolume = impl->probeVolume;
+			vc.probeVolumeFar = impl->probeVolumeFar;
+			memcpy(impl->volumetricCBData, &vc, sizeof(vc));
+
+			impl->TransitionTargets({
+				{ &impl->froxelScatter[cur],  D3D12_RESOURCE_STATE_UNORDERED_ACCESS },
+				{ &impl->froxelScatter[prev], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE },
+				{ &impl->froxelVis[cur],      D3D12_RESOURCE_STATE_UNORDERED_ACCESS },
+				{ &impl->froxelVis[prev],     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE } });
+			ID3D12DescriptorHeap* volumeHeaps[] = { impl->bindlessHeap.Get() };
+			commandList->SetDescriptorHeaps(1, volumeHeaps);
+			commandList->SetComputeRootSignature(impl->computeRootSig.Get());
+			commandList->SetComputeRootConstantBufferView(0, impl->volumetricCB->GetGPUVirtualAddress());
+			commandList->SetComputeRootShaderResourceView(1, impl->accel.TlasAddress());
+			commandList->SetComputeRootShaderResourceView(2, impl->rtMaterials->GetGPUVirtualAddress());
+			commandList->SetComputeRootShaderResourceView(3, impl->rtInstances->GetGPUVirtualAddress() +
+				UINT64(impl->frameIndex % AccelStructure::kFrameSlots) * Impl::MaxInstances * sizeof(RtInstanceGpu));
+			commandList->SetPipelineState(impl->froxelFillPso.Get());
+			commandList->Dispatch((Impl::kFroxelX + 7) / 8, (Impl::kFroxelY + 7) / 8, Impl::kFroxelZ);
+
+			impl->TransitionTargets({
+				{ &impl->froxelScatter[cur], D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE },
+				{ &impl->froxelIntegrated,   D3D12_RESOURCE_STATE_UNORDERED_ACCESS } });
+			commandList->SetPipelineState(impl->froxelIntegratePso.Get());
+			commandList->Dispatch((Impl::kFroxelX + 7) / 8, (Impl::kFroxelY + 7) / 8, 1);
+
+			impl->TransitionTargets({
+				{ &impl->froxelIntegrated, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE },
+				{ &impl->hdr,              D3D12_RESOURCE_STATE_UNORDERED_ACCESS } });
+			D3D12_RESOURCE_BARRIER hdrUav = {};
+			hdrUav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+			hdrUav.UAV.pResource = impl->hdr.resource.Get();   // [5] 라이팅이 쓴 HDR 을 읽고 다시 쓴다
+			commandList->ResourceBarrier(1, &hdrUav);
+			commandList->SetPipelineState(impl->fogApplyPso.Get());
+			commandList->Dispatch((impl->width + 7) / 8, (impl->height + 7) / 8, 1);
+			commandList->ResourceBarrier(1, &hdrUav);
+
+			impl->froxelPrevViewProj = view.viewProj;
+			impl->froxelPrevSunDir = impl->sunDir;
+			impl->froxelHistoryValid = true;
+			impl->froxelLive = cur;
+			impl->froxelCurrent = prev;
+			impl->volumetricLive = true;
+		}
+		else
+		{
+			impl->froxelHistoryValid = false;
+		}
+
 		// ── [7] 반투명 — 투과 재질(얼음) 물체를 forward 로, 뒤에서 앞으로 (Transparent.hlsl, 2026-10-27 렌더 9단계) ──
 		//  ① 이번 프레임 투과 물체 목록(패킷 순번) → 눈에서 먼 순으로 정렬
 		//  ② 화면 색 피라미드: HDR → 밉 0, 밉 i−1 → 밉 i (ColorPyramid.hlsl). 밉마다 상태가 달라 하위 자원 배리어를 직접 건다.
@@ -5991,12 +6197,22 @@ namespace swc {
 				pc.flipbooks[f] = XMUINT4(textureSrv(fb.color), textureSrv(fb.normal),
 					(std::min)(fb.columns, 0xFFFFu) | ((std::min)(fb.rows, 0xFFFFu) << 16), fb.frameCount);
 			}
+			// 2026-11-25 갓레이 시험 브랜치 — [5b] 볼륨이 돌았으면 픽셀마다 해 가시도 · 앞 안개를 읽는다
+			pc.volumetricEnabled = impl->volumetricLive ? 1u : 0u;
+			pc.froxelIntegratedSrv = Impl::BindlessFroxelIntegratedSrv;
+			pc.froxelVisSrv = impl->froxelLive ? Impl::BindlessFroxelVisSrv1 : Impl::BindlessFroxelVisSrv0;
+			pc.froxelNear = Impl::kFroxelNear;
+			pc.froxelFar = Impl::kFroxelFar;
 			memcpy(impl->particleCBData + size_t(slot) * Impl::ParticleCBSize, &pc, sizeof(pc));
 
 			impl->TransitionTargets({
 				{ &impl->hdr,   D3D12_RESOURCE_STATE_RENDER_TARGET },
 				{ &impl->depth, D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
 				                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE } });
+			if (impl->volumetricLive)
+				impl->TransitionTargets({
+					{ &impl->froxelIntegrated,             Impl::kSkyReadState },
+					{ &impl->froxelVis[impl->froxelLive],  Impl::kSkyReadState } });
 			const D3D12_CPU_DESCRIPTOR_HANDLE particleDsv = impl->ReadOnlyDsv();
 			commandList->OMSetRenderTargets(1, &hdrRtv, FALSE, &particleDsv);
 			// 바인드리스 힙을 루트 시그니처보다 먼저(SM 6.6 사양)
@@ -6156,6 +6372,41 @@ namespace swc {
 		barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
 		barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
 		barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+		// 2026-11-25 갓레이 시험 브랜치 — 촬영 요청이 있으면 백버퍼를 리드백 버퍼로 복사한 뒤 PRESENT 로
+		std::wstring shotPath;
+		if (!impl->screenshotRequest.empty())
+		{
+			ID3D12Resource* back = impl->renderTargets[impl->frameIndex].Get();
+			const D3D12_RESOURCE_DESC backDesc = back->GetDesc();
+			UINT64 bytes = 0;
+			impl->device->GetCopyableFootprints(&backDesc, 0, 1, 0, &impl->screenshotLayout, nullptr, nullptr, &bytes);
+			if (!impl->screenshotReadback || impl->screenshotReadback->GetDesc().Width < bytes)
+			{
+				impl->screenshotReadback.Reset();
+				D3D12_HEAP_PROPERTIES readback = HeapProps(D3D12_HEAP_TYPE_READBACK);
+				const D3D12_RESOURCE_DESC desc = BufferDesc(bytes);
+				impl->device->CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc,
+					D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&impl->screenshotReadback));
+			}
+			if (impl->screenshotReadback)
+			{
+				barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+				impl->commandList->ResourceBarrier(1, &barrier);
+				D3D12_TEXTURE_COPY_LOCATION dst = {};
+				dst.pResource = impl->screenshotReadback.Get();
+				dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+				dst.PlacedFootprint = impl->screenshotLayout;
+				D3D12_TEXTURE_COPY_LOCATION src = {};
+				src.pResource = back;
+				src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+				src.SubresourceIndex = 0;
+				impl->commandList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+				barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+				barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+				shotPath = impl->screenshotRequest;
+			}
+			impl->screenshotRequest.clear();
+		}
 		impl->commandList->ResourceBarrier(1, &barrier);
 
 		// GPU 시간 계측 (2026-10-28) — 마지막 표시를 찍고 이번 프레임 타임스탬프를 리드백 버퍼로 옮긴다
@@ -6175,6 +6426,47 @@ namespace swc {
 		impl->swapChain->Present(1, 0);
 		const bool finished = impl->WaitForGpu();
 		impl->frameOpen = false;
+
+		// ── 2026-11-25 갓레이 시험 브랜치 — 촬영한 백버퍼(RGBA8)를 PNG 로(WIC, 24 bpp BGR) ──
+		if (finished && !shotPath.empty() && impl->screenshotReadback)
+		{
+			const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& fp = impl->screenshotLayout;
+			const UINT w = fp.Footprint.Width, h = fp.Footprint.Height;
+			void* mapped = nullptr;
+			D3D12_RANGE readRange = { 0, SIZE_T(fp.Footprint.RowPitch) * h };
+			if (SUCCEEDED(impl->screenshotReadback->Map(0, &readRange, &mapped)))
+			{
+				std::vector<uint8_t> bgr(size_t(w) * h * 3);
+				const uint8_t* rows = static_cast<const uint8_t*>(mapped) + fp.Offset;
+				for (UINT y = 0; y < h; ++y)
+					for (UINT x = 0; x < w; ++x)
+					{
+						const uint8_t* s = rows + size_t(y) * fp.Footprint.RowPitch + size_t(x) * 4;
+						uint8_t* d = bgr.data() + (size_t(y) * w + x) * 3;
+						d[0] = s[2]; d[1] = s[1]; d[2] = s[0];
+					}
+				D3D12_RANGE noWrite = { 0, 0 };
+				impl->screenshotReadback->Unmap(0, &noWrite);
+				ComPtr<IWICImagingFactory> factory;
+				ComPtr<IWICStream> stream;
+				ComPtr<IWICBitmapEncoder> encoder;
+				ComPtr<IWICBitmapFrameEncode> frame;
+				WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+				const bool saved =
+					SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) &&
+					SUCCEEDED(factory->CreateStream(&stream)) &&
+					SUCCEEDED(stream->InitializeFromFilename(shotPath.c_str(), GENERIC_WRITE)) &&
+					SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
+					SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
+					SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) &&
+					SUCCEEDED(frame->Initialize(nullptr)) &&
+					SUCCEEDED(frame->SetSize(w, h)) &&
+					SUCCEEDED(frame->SetPixelFormat(&format)) && IsEqualGUID(format, GUID_WICPixelFormat24bppBGR) &&
+					SUCCEEDED(frame->WritePixels(h, w * 3, UINT(bgr.size()), bgr.data())) &&
+					SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+				OutputDebugStringW((std::wstring(saved ? L"[GRenderer] 화면 촬영 → " : L"[GRenderer] 화면 촬영 실패 → ") + shotPath + L"\n").c_str());
+			}
+		}
 
 		// ── 통계 — GPU 컬링 결과(묶음별 인스턴스 수)를 읽는다. GPU 를 기다린 뒤라 이번 프레임 값이다 ──
 		if (!finished) return;
@@ -6204,6 +6496,7 @@ namespace swc {
 	void GRenderer::SetRayTracingParams(const RayTracingParams& p) { impl->rtParams = p; }
 	const RayTracingParams& GRenderer::GetRayTracingParams() const { return impl->rtParams; }
 	void GRenderer::SetSunDirection(const XMFLOAT3& d) { impl->sunDir = d; }
+	void GRenderer::RequestScreenshot(const std::wstring& path) { impl->screenshotRequest = path; }
 	void GRenderer::SetDebugMode(uint32_t m) { impl->debugMode = m; }
 	uint32_t GRenderer::DebugMode() const { return impl->debugMode; }
 	const RenderStats& GRenderer::Stats() const { return impl->stats; }
