@@ -36,6 +36,11 @@
 #include "Shared/GameLogic/PlayerMovement.h"    // Shared::MoveWorld
 #include "Shared/GameLogic/ShotTrace.h"         // Shared::ShotHit — 2026-11-16 TraceVisibleShot
 #include "Client/Effects/ParticleSystem.h"      // 2026-11-17 피격 파티클
+#include "Client/Effects/Flipbook.h"            // 2026-11-23 파티클 플립북
+#include "Client/Effects/ParticleTexture.h"     // 2026-11-24 파티클 낱장 텍스처
+#include "Shared/World/WorldCatalog.h"          // 2026-11-19 — NPC 모델 주인 = 맵 번호(kWorldCount)
+#include "Client/UI/Hud.h"                      // 2026-11-26 기본 HUD(체력 · 방탄판 · 장탄수 · 나침반)
+#include "Shared/GameObject/Player.h"           // 2026-11-26 내 Player(명세 6.6) — 지금은 체력 · 최대 체력만 채운다
 
 // ============================================================
 //  Client/Engine/Engine.h — 아키텍처 명세서 1절 · 2절
@@ -92,6 +97,7 @@ namespace swc {
 		void ReturnToGameMap();
 		Vec3d GameMapSpawnPoint() const;   // 게임 맵 스폰(착륙 지점 L1 방향, 지면 위 kGroundOffset)
 		void UpdateDebugPlanetObjects();
+		size_t RasterObjectBudget() const;   // 2026-11-17 — 래스터 오브젝트 메시 예산(렌더러 상한 − 다른 몫 − 여유)
 		void ParkNetworkNodes();
 		bool InDebugPlanet() const { return activeDebugPlanet != kNoDebugPlanet; }
 		// 지금 보이는 맵의 번호 — 게임 맵 0, 예시 행성 1 ~ 5(Shared/World/WorldCatalog.h).
@@ -100,13 +106,14 @@ namespace swc {
 		void UpdatePlayer(float);
 		void UpdateWeapons(float);     // 2026-11-15 — 바닥 총 소식 · 든 총 그리기 · 줍기 대상 · E 줍기 · G 떨구기
 		void UpdateFire(float);
-		// length = 총구 앞 kTracerStart 부터 그릴 길이(m). 2026-11-16 — 처음 닿는 곳까지만(언덕 · 벽을 뚫지 않게).
-		void SpawnTracer(const Vec3d& muzzle, const Vec3d& aim, float length);
+		// length = 총구 앞 kLaserBoltStart 부터 날아갈 거리(m). 2026-11-16 — 처음 닿는 곳까지만(언덕 · 벽을 뚫지 않게).
+		//  2026-11-27 — 막대를 한 번에 놓던 것 → 토막이 그 거리 끝까지 날아간다(PlaceLaserBolt).
+		void SpawnLaserBolt(const Vec3d& muzzle, const Vec3d& aim, float length);
 		// 2026-11-15 크로스헤어 맞추기 — 카메라 눈에서 화면 가운데(조준선)로 그은 선이 처음 닿는 곳(겨눈 점)을 찾아
 		//  총구에서 그 점으로 가는 방향을 돌려준다. 겨눌 것이 없으면 사거리 끝 점. range = 든 총의 사거리(m).
 		Vec3d AimDirection(const Vec3d& muzzle, double range) const;
 		// 2026-11-16 — 클라에서 한 발이 처음 닿는 곳(Shared::TraceShot). 몸 = 연결돼 있을 때 그려진 원격 · NPC 자리,
-		//  충돌체 · 지형 = 지금 맵, 지형 허용 0(실제 지면). 겨눈 점(AimDirection) · 예광탄 길이(UpdateFire)가 같이 쓴다.
+		//  충돌체 · 지형 = 지금 맵, 지형 허용 0(실제 지면). 겨눈 점(AimDirection) · 레이저탄 길이(UpdateFire)가 같이 쓴다.
 		Shared::ShotHit TraceVisibleShot(const Vec3d& origin, const Vec3d& direction, double maxDistance, double minDistance) const;
 		void UpdateNetwork(float);
 		void RenderFrame();
@@ -134,6 +141,17 @@ namespace swc {
 		double                    budgetDistance = 0.0;     // 측정 구간에 움직인 거리(m)
 		Vec3d                     budgetLastPos;            // 거리 재기용 앞 프레임 위치
 		uint32_t                  budgetRestreams = 0;      // 측정 구간에 오브젝트를 다시 고른 횟수(UpdateDebugPlanetObjects)
+		// 2026-11-17 TLAS 목록 분리 (render/tlas-select) — 켜면 예시 행성의 TLAS 를 래스터 목록과 따로 만든다(Engine.cpp kTlasSeparateDefault)
+		bool                      tlasSeparate = true;
+		uint32_t                  budgetTlasReselects = 0;  // 측정 구간에 TLAS 목록을 다시 고른 횟수
+		double                    budgetTlasSelectMax = 0.0;   // 그 가운데 가장 오래 걸린 고르기(ms)
+		double                    budgetTlasSelectSum = 0.0;   // 고르기 시간 합(ms)
+		size_t                    budgetTlasExamined = 0;   // 마지막 고르기에서 훑은 배치 수
+		double                    budgetTlasWarmupMax = 0.0;   // 예열 중(들어간 직후 첫 고르기 포함) 가장 오래 걸린 고르기(ms)
+		double                    budgetStreamMax = 0.0;    // 측정 구간 StreamObjects(래스터 고르기) 최대(ms)
+		size_t                    rasterOthers = 512;       // 2026-11-17 예시 행성 장면의 «배치 오브젝트가 아닌» 래스터 인스턴스 수(앞 프레임, 처음은 어림 512)
+		bool                      lastRtSeparate = false;   // 마지막 메인 패킷이 TLAS 목록을 따로 넘겼나
+		size_t                    lastRtCount = 0;          // 그 TLAS 목록(또는 래스터 목록) 크기
 
 		HWND hwnd = nullptr;
 
@@ -178,6 +196,11 @@ namespace swc {
 		Camera                 camera;            // 명세 1절에 자리가 없다
 		PlayerController       controller;        // → Player(6.6) · Game Logic(8절). 입력은 Class Bridge 경유(6.6.3)
 		NodeHandle             player = kInvalidNode;
+		// 2026-11-26 내 Player(명세 6.6 · DynamicObject 6.4.2) — 사용자 «다이나믹 클래스에 체력 만들고 UI에 체력바 연동 시켜줘».
+		//  지금은 health · maxHealth 만 쓴다: health = 서버가 판정한 값(Network::MyHealth, 6.13 · 18절 원칙 4), maxHealth = Shared::Player 기본값 100(Shared::kMaxHealth — Player.cpp).
+		//  HUD 체력바는 이 값을 읽는다(UpdateHud). 위치 · 이동은 아직 controller · player 노드가 든다(다른 것은 옮기지 않았다).
+		//  2026-11-27 든 총(weapon — 종류 · 현재 탄수 · 장전)도 여기 — 접속 중 = 서버 값(Network::MyWeaponState), 오프라인 = 직접. HUD 장탄수가 읽는다.
+		Shared::Player         localPlayer;
 		Vec3d                  spawnPosition;     // 접지 보정한 시작 위치. 표시 시 재조회하지 않는다.
 
 		// 캐릭터 모델. 플레이어·원격 플레이어·NPC 가 같은 메시·재질을 공유한다.
@@ -198,26 +221,59 @@ namespace swc {
 		// 원격 플레이어 · NPC 노드 → Scene 의 OtherPlayer · NPC (6.10)
 		std::unordered_map<uint32_t, NodeHandle> remoteNodes;
 		std::vector<NodeHandle>                  freeRemoteNodes;
-		std::unordered_map<uint32_t, NodeHandle> npcNodes;
-		std::vector<NodeHandle>                  freeNpcNodes;
-
-		// ── 사격 효과 (임시) ────────────────────────────────
-		//  얇고 긴 상자를 발사선에 잠깐 놓는 것뿐이다. 명세에는 이펙트 자리가 없다 —
-		//  나중에 Scene 의 표시 요소나 파티클(설계 v1)로 옮긴다.
-		//  노드는 원격 플레이어와 같은 방식으로 재사용한다(Scene 에 삭제 API 가 없다).
-		struct Tracer
+		// NPC 노드 (2026-11-19, 사용자 «NPC모델은 행성에 소속 시켜서 … 행성 해제 하는 경우는 그래픽 메모리에서 빼줘»)
+		//  모델 주인 = 맵 번호(Shared::kWorlds) — 0 = 게임 맵(캐릭터 모델), 1 ~ 5 = 예시 행성 i - 1 의 NPC 모델(PlanetDebugScene::NpcModel).
+		//  주인마다 빈 노드 목록을 따로 둔다 — 노드는 그 모델의 GPU 메시를 가리키므로 다른 모델 자리에 다시 쓰지 않는다.
+		//  행성을 내리기 전에 그 주인의 노드를 장면에서 비운다(ReleaseNpcNodes) — 그 뒤 행성이 모델을 GPU 에서 놓는다.
+		struct NpcNode
 		{
 			NodeHandle node = kInvalidNode;
-			float      life = 0.0f;      // 남은 시간 (s)
+			uint32_t   owner = 0;   // 모델 주인(맵 번호)
+		};
+		std::unordered_map<uint32_t, NpcNode> npcNodes;
+		std::vector<NodeHandle>               freeNpcNodes[Shared::kWorldCount];
+		uint32_t     NpcModelOwner() const;              // 지금 맵의 NPC 모델 주인(행성 NPC 모델이 없으면 0 = 캐릭터 모델)
+		const Model& NpcModelOf(uint32_t owner) const;
+		// 2026-11-25 — 지금 맵 NPC 의 몸 충돌체(몬스터 COL_). 몬스터 모델로 그리고 있고 충돌체도 읽었을 때만 — 아니면 nullptr(캐릭터 캡슐).
+		//  겨눈 점(TraceVisibleShot)과 C 키 와이어가 같은 것을 쓴다(그린 것 = 판정한 것).
+		const Shared::CollisionWorld* NpcBodyCollision() const;
+		void         ReleaseNpcNodes(uint32_t owner);     // 그 주인의 NPC 노드를 장면에서 비운다(LegacyScene::ClearSubtree — 다시 쓰지 않는다)
+
+		// ── 레이저탄 (임시) ────────────────────────────────
+		//  2026-11-27 예광탄 → 레이저탄(사용자 «예광빔 그 녀석을 레이저탄으로 목적을 수정해줘») — 레이저 라이플이 쏘는 탄 자체.
+		//  얇은 상자 토막이 발사선을 따라 날아가는 것뿐이다(2026-11-27 — 그 전에는 맞은 곳까지 막대를 0.06 s 놓았다).
+		//  명세에는 이펙트 자리가 없다 — 나중에 Scene 의 표시 요소나 파티클(설계 v1)로 옮긴다.
+		//  노드는 원격 플레이어와 같은 방식으로 재사용한다(Scene 에 삭제 API 가 없다).
+		struct LaserBolt
+		{
+			NodeHandle node = kInvalidNode;
+			Vec3d      origin{};       // 쏜 순간의 총구
+			Vec3d      dir{};          // 날아가는 방향(단위) = 상자 Z 축
+			Vec3d      side{};         // 상자 X 축(쏜 순간에 정한다)
+			Vec3d      lift{};         // 상자 Y 축
+			double     head = 0.0;     // 앞 끝이 총구에서 간 거리 (m) — 2026-11-27 남은 시간(life) 대신
+			double     end = 0.0;      // 처음 닿는 곳까지 거리 (m) — 앞 끝이 여기서 멈추고 꼬리가 따라 들어간다
 		};
 
-		MeshHandle              tracerMesh = kInvalidMesh;
-		std::vector<Tracer>     tracers;
-		std::vector<NodeHandle> freeTracerNodes;
+		MeshHandle              laserBoltMesh = kInvalidMesh;
+		std::vector<LaserBolt>  laserBolts;
+		std::vector<NodeHandle> freeLaserBoltNodes;
+		// 2026-11-27 — 토막 하나를 지금 자리(앞 끝 · 꼬리)에 놓는다. 꼬리까지 맞은 곳에 들어갔으면 false(치울 것).
+		bool PlaceLaserBolt(const LaserBolt& bolt);
 
 		// ── 피격 파티클 (2026-11-17, Client/Effects/ParticleSystem.h · 명세 21절) ──
 		//  UpdateFire 가 내 발이 처음 닿는 곳에 효과를 만들고, Run 이 매 프레임 움직이고(UpdateNetwork 뒤), RenderFrame 이 패킷에 담는다.
 		ParticleSystem          particles;
+		// 파티클 플립북 (2026-11-23 사용자 «리소스 매니저에서 읽어 넘겨주면 플립북으로 다룰 수 있도록»)
+		//  BuildGameLoad 단계 0 이 ResourceManager::RequestTexture 로 색 · 노멀을 읽어 Flipbook::Create 로 올리고 층에 붙인다.
+		//  파일이 없으면 그 그림만 빠진다(로그만). 표 = Engine.cpp kParticleFlipbooks — 칸 수 = 표 줄 수(static_assert).
+		//  2026-11-24 — 피 1 + 먼지 3 + 연기 3(사용자 «먼지 전부, 연기 전부»). ParticleSystem::AddFlipbook 으로 층에 여러 장.
+		//  2026-11-25 — 피 1 → 8(유체 시뮬 4판 × 정면 · 측면, 판마다 한 묶음 — 사용자 «정면 측면 둘다 출력»).
+		std::array<Flipbook, 14> particleFlipbooks;
+		// 파티클 낱장 텍스처 (2026-11-24 사용자 «일반 텍스처용 클래스 하나 만들어줘. 회전이 가능하게»)
+		//  플립북과 같은 길로 읽어 ParticleTexture::Create → ParticleSystem::AddTexture. 표 = Engine.cpp kParticleTextures.
+		//  2026-11-24 — 먼지 13 + 연기 50(«먼지 전부, 연기 전부»).
+		std::array<ParticleTexture, 63> particleTextures;
 
 		// ── 총 모델 (2026-11-14, Shared/GameObject/Weapon.h · Client/Weapon/WeaponModels.h) ──
 		//  총 종류 × 1인칭 · 3인칭을 게임 로드 때 한 번 올린다. 명세에는 21절 «작업 중 추가된 클래스» 에 있다.
@@ -236,9 +292,13 @@ namespace swc {
 		//  사용자: «주우면 애니메이션 시에 적절한 위치에 총을 고정시키고, 쏠 수 있도록 해줘. 줍기, 떨구기 둘 다 구현하면 되는거야.
 		//          이때 공중에 있는것을 줍고, 떨구면 땅바닥에 떨어지도록. 공중에 있는 총은 사라지지 않게»
 		//  접속 중 = 서버가 정한 것(network.MyWeapon · WeaponOf · 바닥 총 소식), 오프라인 = 아래 offline* 로 혼자 처리.
+		//  ★ 2026-11-27 내 든 총 = localPlayer.weapon(Shared::Weapon — 종류 · 현재 탄수 · 장전).
+		//    접속 중 = 매 프레임 서버 값으로 채운다(Network::MyWeaponState, 메인 루프 UpdateNetwork 뒤), 오프라인 = 여기서 직접 바꾼다.
+		//    (그 전에는 오프라인 든 총 종류만 offlineHeld 로 따로 들었다 — 지웠다)
 		WeaponScene               weaponScene;
-		Shared::WeaponType        offlineHeld = Shared::WeaponType::None;   // 오프라인일 때 든 총
 		uint32_t                  offlineNextGroundId = 1;
+		std::unordered_map<uint32_t, Shared::Weapon> offlineGroundAmmo;     // 오프라인 바닥 총 번호 → 떨군 때의 탄 상태(2026-11-27, 서버 GroundWeapon::weapon 과 같은 규칙)
+		float                     reloadRequestTimer = 0.0f;   // 접속 중 장전 요청을 보낸 뒤 서버 답을 기다리는 남은 시간(s) — 그동안 쏘지 않는다(Engine.cpp kReloadRequestTimeout)
 		std::vector<GroundWeaponEvent> groundEventScratch;                   // 네트워크에서 꺼낸 바닥 총 소식(매 프레임 재사용)
 		struct PickupTarget
 		{
@@ -250,8 +310,8 @@ namespace swc {
 		};
 		PickupTarget              pickupTarget;     // 지금 E 로 주울 총(가장 가까운 것, Shared::kWeaponPickupRange 안)
 		float                     fireCooldown = 0.0f;   // 다음 발까지 남은 시간(s) — 든 총의 발 간격. 0 이면 «게이트가 열림»
-		uint32_t                  shotsFired = 0;        // 예광탄 간격(WeaponSpec::tracerEvery) 세기
-		Shared::WeaponType HeldWeapon() const;           // 지금 든 총(접속 = 서버 값, 오프라인 = offlineHeld)
+		uint32_t                  shotsFired = 0;        // 레이저탄 간격(WeaponSpec::laserBoltEvery) 세기
+		Shared::WeaponType HeldWeapon() const;           // 지금 든 총 종류 = localPlayer.weapon.type(접속 = 서버 값, 오프라인 = 직접)
 		Shared::MoveWorld  WeaponMoveWorld() const;      // 떨군 자리 · 진열 자리 계산용(planet · 지형)
 		void FindPickupTarget();
 		void OfflinePickup(const PickupTarget& target);
@@ -263,6 +323,11 @@ namespace swc {
 		//  서버가 «내 발이 NPC 에 맞았다»(Network::TakeNpcHits)고 알리면 hitMarkerTimer 를 kHitMarkerSeconds 로 채운다.
 		TextureHandle           hitMarkerTexture = kInvalidTexture;
 		float                   hitMarkerTimer = 0.0f;   // 남은 표시 시간(s). 0 이면 그리지 않는다
+		// 기본 HUD (2026-11-26) — 체력 · 방탄판 · 장탄수 · 나침반(Client/UI/Hud.h). 게임 씬이 아직 Engine 에 있어 크로스헤어처럼 여기 둔다.
+		//  만들기 = 게임 리소스 로드 끝(크로스헤어와 같은 자리), 값 채우기 = UpdateHud(메인), 그리기 = RenderFrame 의 UI 몫.
+		Hud                     hud;
+		float                   hudSeconds = 0.0f;   // HUD 시계 — 장전 안내 깜빡임(2026-11-27, 팀원 명세 timeSeconds)
+		void UpdateHud(float);
 
 		FramePacket               packet;       // 렌더 추출 ④ — 매 프레임 다시 채우고 메모리는 재사용한다
 		std::vector<UISprite>     uiSprites;    // 렌더 추출 ④ 의 UI 몫

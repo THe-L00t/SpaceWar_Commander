@@ -53,9 +53,17 @@
 //     반대로 예전 규칙은 조작된 클라에게 평균 1.33 배까지 허용했다.)
 constexpr double kFireBurstShots = 3.0;			//한꺼번에 받아 주는 발 수 — 클라 Engine.cpp kMaxShotsPerFrame 과 같게
 
+// ── 탄 · 장전 (2026-11-27, 사용자 «무기에 현재 탄수를 추가해서 장전과 UI 연결을 구현해줘») ──────────
+//  · 든 총의 탄 상태(Shared::Weapon — 현재 탄수 magazine · 장전 남은 시간)는 세션이 들고 틱 스레드만 바꾼다(줍기 · 떨구기와 같은 규칙).
+//  · 한 발 = 판정(ResolveFire) 직전에 Weapon::ConsumeShot — 빈 탄창 · 장전 중 · 쏜 뒤 총이 바뀌었으면 그 발은 버린다.
+//  · 장전 = 클라의 WeaponReload → 틱 스레드가 Weapon::StartReload, 틱마다 AdvanceReload(흐른 시간), 다 되면 탄창을 가득 채운다.
+//    예비탄은 없다 — 몇 번이고 장전된다(같은 날 사용자 «예비탄없애고 … 몇 번이고 장전가능하게 할거야»). 로그의 «탄 a / b» = 현재 / 최대 장탄수.
+//  · 바뀔 때마다 당사자에게 WeaponAmmo(SendAmmo). 클라는 그 값으로 HUD 를 그리고 빈 탄창이면 쏘지 않는다.
+//  · 바닥 총도 탄 상태를 든다 — 떨군 총을 다시 주우면 남은 탄 그대로(장전은 취소), 공중 진열에서 주우면 가득.
+
 // ── 맵 번호 (2026-11-01, 사용자 «맵번호 적용해줘») ────────────────────
 //  세션마다 맵 번호(0 = 게임 맵, 1 ~ 5 = 예시 행성, Shared/World/WorldCatalog.h)를 들고,
-//  같은 맵에 있는 사람끼리만 판정 · 송신한다(이동 · 사격 · 체력 · 위치). NPC 는 게임 맵에만 있다.
+//  같은 맵에 있는 사람끼리만 판정 · 송신한다(이동 · 사격 · 체력 · 위치). NPC 도 맵마다 따로 있다(2026-11-19 — 전에는 게임 맵에만).
 //  접속하면 게임 맵에 선다. 클라가 JoinWorld 를 보내면 틱 스레드가 옛 맵에서 빼고(PlayerLeave),
 //  그 맵을 준비해(처음이면 ThreadLoadWorld 가 따로 읽는다) 스폰 자리에 세운 뒤 WorldJoined 로 알린다(HandleWorldJoin).
 //  근거: 노션 「충돌 처리 ②」 0절 결정 1번 «예시행성돠 게임맵 둘 다» · 4번 B안 · 3절 서버 표 «맵 — WorldSet, 세션마다 worldId».
@@ -235,21 +243,38 @@ public:
 		::LeaveCriticalSection(&m_csInput);
 	}
 
-	//틱 스레드 — 워커가 남긴 줍기 · 떨구기 요청을 가져간다.
-	void TakeWeaponRequests(bool &bPickup, uint8_t &source, uint32_t &id, bool &bDrop)
+	//워커 — WeaponReload 를 받았다(2026-11-27 장전).
+	void RequestReload()
+	{
+		::EnterCriticalSection(&m_csInput);
+		m_bHasReload = true;
+		::LeaveCriticalSection(&m_csInput);
+	}
+
+	//틱 스레드 — 워커가 남긴 줍기 · 떨구기 · 장전 요청을 가져간다.
+	void TakeWeaponRequests(bool &bPickup, uint8_t &source, uint32_t &id, bool &bDrop, bool &bReload)
 	{
 		::EnterCriticalSection(&m_csInput);
 		bPickup = m_bHasPickup;
 		source = m_pickupSource;
 		id = m_pickupId;
 		bDrop = m_bHasDrop;
+		bReload = m_bHasReload;
 		m_bHasPickup = false;
 		m_bHasDrop = false;
+		m_bHasReload = false;
 		::LeaveCriticalSection(&m_csInput);
 	}
 
 	Shared::WeaponType HeldWeapon() const				{ return (Shared::WeaponType)m_heldType.load(); }
-	void SetHeldWeapon(Shared::WeaponType type)			{ m_heldType = (uint8_t)type; }		//틱 스레드만
+	//든 총을 바꾼다(탄 상태째, 2026-11-27). 빈손 = Shared::Weapon{}. 틱 스레드만.
+	void SetHeldWeapon(const Shared::Weapon &weapon)
+	{
+		m_weapon = weapon;
+		m_heldType = (uint8_t)weapon.type;
+	}
+	//든 총의 탄 상태(현재 탄수 · 장전) — 틱 스레드만 읽고 바꾼다(ResolveFire 의 한 발 · 장전).
+	Shared::Weapon &HeldWeaponState()					{ return m_weapon; }
 
 	//판정한 이동 상태 — 떨군 총의 손 자리를 구한다. 틱 스레드만.
 	const Shared::MoveState &Move() const { return m_move; }
@@ -489,6 +514,12 @@ private:
 				RequestDrop();
 			break;
 
+		//장전(2026-11-27) — 줍기 · 떨구기와 같이 요청만 남긴다. 되는지(탄창 · 이미 장전 중)는 틱 스레드가 본다.
+		case Shared::PacketType::WeaponReload:
+			if (nSize == (int)sizeof(Shared::WeaponReloadPacket))
+				RequestReload();
+			break;
+
 		default:
 			break;		//모르는 종류는 크기만큼 건너뛴다
 		}
@@ -612,12 +643,14 @@ private:
 	double		m_fFireBudgetMs;	//연사 예산(ms) — 흐른 시간만큼 차고(상한 kFireBurstShots × 간격) 한 발에 간격만큼 쓴다. 〃
 
 	// ── 총 (2026-11-15 줍기 · 떨구기) ──
-	std::atomic<uint8_t>	m_heldType{ (uint8_t)Shared::WeaponType::None };	//든 총 — 틱 스레드가 쓰고 워커(사격 검사)가 읽는다. 접속하면 빈손
+	std::atomic<uint8_t>	m_heldType{ (uint8_t)Shared::WeaponType::None };	//든 총 종류 — m_weapon.type 의 사본. 틱 스레드가 쓰고 워커(사격 검사)가 읽는다. 접속하면 빈손
+	Shared::Weapon			m_weapon;							//든 총의 탄 상태(2026-11-27) — 틱 스레드만
 	std::atomic<bool>		m_bNeedsWeaponSnapshot{ true };		//그 맵 바닥 총 · 남이 든 총을 보내야 한다 — 접속 직후 true
 	bool					m_bHasPickup = false;				//워커가 받은 WeaponPickup — 잠금 안에서만
 	uint8_t					m_pickupSource = 0;					//〃
 	uint32_t				m_pickupId = 0;						//〃
 	bool					m_bHasDrop = false;					//워커가 받은 WeaponDrop — 잠금 안에서만
+	bool					m_bHasReload = false;				//워커가 받은 WeaponReload — 잠금 안에서만(2026-11-27)
 
 	IO_CONTEXT	m_recvCtx;
 };
@@ -630,8 +663,14 @@ SOCKET	g_hSocket;									//서버의 리슨 소켓
 HANDLE	g_hIocp;									//IOCP 핸들
 LONG	g_nNextPlayerId = 0;						//플레이어 번호 발급기
 
-//NPC 무리. 행동 스레드 하나만 건드린다.
-srv::NpcWorld	g_npcWorld;
+//NPC 무리 — 맵마다 하나(2026-11-19 사용자 «레거시 씬에만 NPC생기는데 다른 행성에서도 100명 생기게 해줘»).
+//  번호 = 맵 번호(Shared/World/WorldCatalog.h). 행동 스레드 하나만 건드린다.
+//  게임 맵(0)은 시작할 때, 예시 행성(1 ~ 5)은 그 맵을 다 읽은(WORLD_READY) 첫 틱에 시작 지점 둘레에 kNpcSpawnCount 마리를 깐다.
+srv::NpcWorld	g_npcWorlds[Shared::kWorldCount];
+
+//맵마다 NPC 번호를 띄운다 — 맵 w 의 첫 번호 = w × kNpcIdStride + 1. 한 맵의 NPC 는 kNpcSpawnCount 마리라 넘치지 않는다.
+inline constexpr uint32_t kNpcIdStride = 100000;
+inline uint32_t NpcIdBase(uint32_t nWorld) { return nWorld * kNpcIdStride + 1; }
 
 //발사 요청 큐. IOCP 워커가 넣고 행동 스레드가 비운다.
 CRITICAL_SECTION			g_csFire;
@@ -644,12 +683,16 @@ volatile LONG	g_bRunning = 1;						//종료 시 행동 스레드를 세운다
 //  0 = 게임 맵(시작할 때 읽는다), 1 ~ 5 = 예시 행성(누가 처음 들어오려 할 때 ThreadLoadWorld 가 따로 읽는다).
 //  ★ 다 읽은 맵은 그 뒤로 읽기만 한다 — g_worldState 가 WORLD_READY 가 된 뒤에만 보므로 락이 필요 없다.
 //  ★ 맵마다 다른 것은 접지면 · 충돌체 · 스폰 방향뿐이다(모든 맵이 같은 행성 중심 · 반경 — PlanetConst.h).
-//  ★ NPC 는 게임 맵에만 있다 — g_npcWorld 는 맵 0 의 지형 · 충돌체를 본다.
+//  ★ NPC 는 맵마다 따로 있다(2026-11-19) — g_npcWorlds[w] 가 맵 w 의 지형 · 충돌체를 본다.
 struct ServerWorld
 {
 	Shared::PlanetSurface	surface;		//접지면 — 클라와 같은 맵 glb 의 같은 노드(PlanetSurface::IsGroundObject)
 	Shared::TerrainSampler	terrain;
 	Shared::CollisionWorld	collision;		//정적 오브젝트 충돌체 — 클라와 같은 묶음(예시 행성은 같은 배치 JSON 을 씌운다)
+	//이 맵 NPC(몬스터)의 몸 충돌체(2026-11-25, 사용자 «서버는 npc위치에 충돌체 정보만 씌워서 충돌계산만»)
+	// — 몬스터 glb 의 COL_ 부위 메시만(LoadBodyPack). 인스턴스는 없다 — 쏠 때 NPC 자리에 씌운다(ResolveFire · TraceShot).
+	// 게임 맵(npcModel 없음)이나 못 읽으면 비어 있다 → 그 NPC 는 캐릭터 몸(이동 캡슐)으로 맞는다.
+	Shared::CollisionWorld	npcBody;
 	Shared::MoveWorld		move;			//이동이 보는 세계 — 클라 PlayerController::World() 와 같은 값이어야 같은 판정이 나온다
 	double					spawnUp[3] = { 0.0, 1.0, 0.0 };		//스폰 방향(행성 중심 기준 단위 벡터)
 
@@ -661,6 +704,7 @@ struct ServerWorld
 		uint32_t			id;
 		Shared::WeaponType	type;
 		Shared::WeaponDrop	drop;			//손 → 누운 자세(새로 들어온 사람에게는 누운 자세만)
+		Shared::Weapon		weapon;			//떨군 때의 탄 상태(2026-11-27) — 다시 주우면 이대로 든다(장전은 취소)
 	};
 	std::vector<GroundWeapon>		ground;						//바닥 총 — 떨군 순서(앞이 가장 오래됨)
 	uint32_t						nextGroundId = 1;
@@ -834,6 +878,18 @@ bool LoadExampleWorld(uint32_t nWorld)
 
 	world.move.terrain = &world.terrain;
 	world.move.collision = bCollision ? &world.collision : NULL;
+
+	//NPC 몸 충돌체(2026-11-25) — 몬스터 glb 에서 COL_ 부위 메시만 남긴다(화면 메시 · 재질 · 텍스처는 버린다).
+	//  못 읽으면 경고만 — 그 맵 NPC 는 캐릭터 몸(이동 캡슐)으로 맞는다.
+	if (info.npcModel)
+	{
+		if (world.npcBody.LoadBodyPack((dir + info.npcModel).c_str(), error))
+			printf("[맵] 맵 %u(%s) NPC 몸 충돌체 %zu부위 · 삼각형 %zu\n",
+				nWorld, info.name, world.npcBody.MeshCount(), world.npcBody.MeshTriangleCount());
+		else
+			printf("[맵] 경고: 맵 %u(%s) NPC 몸 충돌체를 읽지 못해 캐릭터 캡슐로 맞습니다 (%s)\n",
+				nWorld, info.name, Narrow(error).c_str());
+	}
 
 	printf("[맵] 맵 %u(%s) 을 읽었습니다 — 접지 삼각형 %zu · 충돌체 %zu개(작은 돌 제외 %zu) · 스폰 %s · %.1fs\n",
 		nWorld, info.name, world.surface.TriangleCount(),
@@ -1094,7 +1150,7 @@ DWORD WINAPI ThreadComplete(LPVOID pParam)
 //    대역폭만 는다.
 //
 //  ★ 스레드를 하나만 쓴다
-//    NPC 를 건드리는 것은 이 스레드뿐이다. IOCP 작업자 스레드는 g_npcWorld 를
+//    NPC 를 건드리는 것은 이 스레드뿐이다. IOCP 작업자 스레드는 g_npcWorlds 를
 //    모른다. 그래서 NPC 쪽에는 락이 없다.
 /////////////////////////////////////////////////////////////////////////
 //  발사 큐 — 워커가 넣고 행동 스레드가 통째로 가져간다.
@@ -1181,15 +1237,15 @@ void BroadcastNeutralized(uint32_t nWorld, UINT32 nPlayerId, UINT32 nAttackerId,
 	SendToWorld(nWorld, &pkt, (int)sizeof(pkt), 0);
 }
 
-//NPC 는 게임 맵에만 있다(2026-11-01 맵 번호).
-void BroadcastNpcDespawn(UINT32 nNpcId)
+//그 NPC 가 있는 맵의 사람에게만(2026-11-19 맵마다 NPC 무리 — 전에는 게임 맵에만 있었다).
+void BroadcastNpcDespawn(uint32_t nWorld, UINT32 nNpcId)
 {
 	Shared::NpcDespawnPacket pkt = {};
 	pkt.header.size = (uint16_t)sizeof(pkt);
 	pkt.header.type = Shared::PacketType::NpcDespawn;
 	pkt.npcId = nNpcId;
 
-	SendToWorld(Shared::kWorldGameMap, &pkt, (int)sizeof(pkt), 0);
+	SendToWorld(nWorld, &pkt, (int)sizeof(pkt), 0);
 }
 
 //쏜 사람에게만 — «네 발이 이 NPC 에 맞았다»(2026-11-16 NPC 명중 표시). 클라는 이것을 받아 크로스헤어 둘레에 X 를 띄운다.
@@ -1203,12 +1259,27 @@ void SendNpcHit(const SessionPtr &pShooter, UINT32 nNpcId)
 	pShooter->Send(&pkt, (int)sizeof(pkt));
 }
 
+//당사자에게만 — 내 든 총의 탄 상태(2026-11-27 탄 · 장전). ★ 틱 스레드에서만 부른다(탄 상태를 바꾸는 쪽과 같다).
+//  클라는 이 값으로 HUD 장탄수 · 장전 표시를 그리고, 빈 탄창 · 장전 중이면 쏘지 않는다.
+void SendAmmo(const SessionPtr &pSession)
+{
+	const Shared::Weapon &weapon = pSession->HeldWeaponState();
+	Shared::WeaponAmmoPacket pkt = {};
+	pkt.header.size = (uint16_t)sizeof(pkt);
+	pkt.header.type = Shared::PacketType::WeaponAmmo;
+	pkt.weaponType = (uint8_t)weapon.type;
+	pkt.magazine = weapon.magazine;
+	pkt.reloadLeft = weapon.reloadLeft;
+
+	pSession->Send(&pkt, (int)sizeof(pkt));
+}
+
 /////////////////////////////////////////////////////////////////////////
 //  한 발을 판정한다. ★ 행동 스레드에서만 부른다.
 //
 //  순서: 쏜 사람 -> 방향·원점 검사 -> 한 발의 레이(Shared::TraceShot — 몸 · 충돌체 · 지형 중 먼저 닿는 것) -> 피해.
 //  클라는 «누가 맞았는지» 를 말하지 않는다 (명세 18절 원칙 4).
-//  ★ 쏜 사람의 맵 안에서만 판정한다(2026-11-01 맵 번호) — 대상 = 같은 맵 플레이어(+ 게임 맵이면 NPC), 가림 = 그 맵 지형.
+//  ★ 쏜 사람의 맵 안에서만 판정한다(2026-11-01 맵 번호) — 대상 = 같은 맵 플레이어 + 그 맵 NPC(2026-11-19 맵마다), 가림 = 그 맵 지형.
 void ResolveFire(const FireRequest &req, const std::vector<SessionPtr> &list)
 {
 	//1) 쏜 사람. 그 사이 나갔거나 맵을 바꾸는 중이면 버린다.
@@ -1225,6 +1296,12 @@ void ResolveFire(const FireRequest &req, const std::vector<SessionPtr> &list)
 	const Shared::WeaponType weaponType = (Shared::WeaponType)req.weaponType;
 	if (!Shared::IsWeaponType(weaponType)) return;
 	const Shared::WeaponSpec &spec = Shared::SpecOf(weaponType);
+
+	//1-1) 탄(2026-11-27) — 받은 순간의 총을 지금도 들고 있고 · 장전 중이 아니고 · 탄창에 탄이 있어야 한다. 아니면 이 발은 없던 것으로 한다.
+	//     한 발 빼고 쏜 사람에게 남은 탄을 알린다(막히든 빗나가든 탄은 쓴다).
+	Shared::Weapon &weapon = pShooter->HeldWeaponState();
+	if (weapon.type != weaponType || !weapon.ConsumeShot()) return;
+	SendAmmo(pShooter);
 
 	//2) 방향. 길이가 0 이면 버린다.
 	const double dx = req.dir[0], dy = req.dir[1], dz = req.dir[2];
@@ -1253,12 +1330,15 @@ void ResolveFire(const FireRequest &req, const std::vector<SessionPtr> &list)
 	}
 
 	//4) 한 발의 레이 — Shared::TraceShot(클라 크로스헤어 겨눈 점과 같은 함수, 2026-11-15 사용자 «벽에 막히는건 당연히 막혀야지»).
-	//   대상 = 같은 맵의 다른 플레이어(+ 게임 맵이면 살아 있는 NPC) — 몸통 중심의 구(kHitRadius).
+	//   대상 = 같은 맵의 다른 플레이어 + 그 맵의 살아 있는 NPC(2026-11-19 맵마다) — 그 몸의 충돌체(2026-11-25):
+	//   NPC = 맵의 몬스터 몸 충돌체(world.npcBody, COL_ 부위)를 NPC 자리에 씌운 것, 플레이어 · 몸 충돌체 없는 맵의 NPC = 이동 캡슐.
+	//   (예전 «몸통 중심의 구 kHitRadius 1.2 m» 는 지웠다 — 사용자 «구로 판정하라 한적 없고 충돌체 이용하라 했는데»)
 	//   가림 = 그 맵의 충돌체(건물 · 바위 · 소품 · 나무 · 총 진열 상자)와 지형. 가장 먼저 닿는 것이 몸이면 명중, 아니면 막힘.
 	//   지형은 0.5 m 깊이까지 봐준다(예전 TerrainBlocks 의 여유와 같다 — 땅을 스치듯 지나는 발).
 	//   ★ 예전(~11-15): 가장 가까운 몸을 고른 뒤 지형만 봤다 — 건물 · 바위를 총알이 지나갔다(노션 「사격 시스템 설명」 4.2 의 1).
+	srv::NpcWorld &npcWorld = g_npcWorlds[nWorld];
 	std::vector<Shared::ShotTarget> targets;
-	targets.reserve(list.size() + (nWorld == Shared::kWorldGameMap ? g_npcWorld.Count() : 0));
+	targets.reserve(list.size() + npcWorld.Count());
 	for (size_t i = 0; i < list.size(); ++i)
 	{
 		if (list[i]->PlayerId() == req.nShooterId) continue;
@@ -1270,12 +1350,12 @@ void ResolveFire(const FireRequest &req, const std::vector<SessionPtr> &list)
 	}
 	const size_t nPlayerTargets = targets.size();   // 앞쪽 = 플레이어, 뒤쪽 = NPC
 
-	if (nWorld == Shared::kWorldGameMap)	//NPC 는 게임 맵에만 있다 — 쓰러진 NPC 는 Snapshot 에서 빠진다
-	{
+	{	//그 맵의 NPC(2026-11-19 맵마다) — 쓰러진 NPC 는 Snapshot 에서 빠진다. 아직 안 깐 맵이면 비어 있다.
 		std::vector<srv::NpcView> npcs;
-		g_npcWorld.Snapshot(npcs);
+		npcWorld.Snapshot(npcs);
+		const Shared::CollisionWorld *npcBody = world.npcBody.BodyPack() ? &world.npcBody : NULL;   //없으면 캐릭터 캡슐
 		for (const srv::NpcView &npc : npcs)
-			targets.push_back({ Shared::Vec3d{ npc.pos.x, npc.pos.y, npc.pos.z }, npc.npcId });
+			targets.push_back({ Shared::Vec3d{ npc.pos.x, npc.pos.y, npc.pos.z }, npc.npcId, npcBody });
 	}
 
 	Shared::ShotOptions options;
@@ -1306,7 +1386,7 @@ void ResolveFire(const FireRequest &req, const std::vector<SessionPtr> &list)
 	{
 		//★ 2026-11-16 사용자 «플레이어가 쏜 총이 NPC를 맞추면 x표시로 크로스헤어 주변에 표시해줘» — 쏜 사람에게 알린다(쓰러뜨린 발도).
 		SendNpcHit(pShooter, nHitNpc);
-		if (g_npcWorld.Damage(nHitNpc, spec.damage))
+		if (npcWorld.Damage(nHitNpc, spec.damage))
 			printf("[명중] 플레이어 %u -> NPC %u 쓰러짐 (%.1fm)\n", req.nShooterId, nHitNpc, fBest);
 		else
 			printf("[명중] 플레이어 %u -> NPC %u (%.1fm) · %d틱 멈춤\n", req.nShooterId, nHitNpc, fBest, srv::kNpcHitStunTicks);
@@ -1401,6 +1481,8 @@ void DropHeldWeapon(const SessionPtr &pSession, uint32_t nWorld)
 	g.id = world.nextGroundId++;
 	g.type = held;
 	g.drop = Shared::SettleDroppedWeapon(world.move, held, move.position, move.up, move.facing);
+	g.weapon = pSession->HeldWeaponState();		//남은 탄째 떨군다(2026-11-27) — 하던 장전은 취소, 탄은 그대로
+	g.weapon.CancelReload();
 	world.ground.push_back(g);
 
 	while (world.ground.size() > Shared::kMaxGroundWeapons)
@@ -1412,42 +1494,39 @@ void DropHeldWeapon(const SessionPtr &pSession, uint32_t nWorld)
 	const Shared::GroundWeaponSpawnPacket spawn = MakeGroundSpawn(g, false);
 	SendToWorld(nWorld, &spawn, (int)sizeof(spawn), 0);
 
-	pSession->SetHeldWeapon(Shared::WeaponType::None);
-	printf("[총] 플레이어 %u : %s 떨굼 (바닥 총 %u, 맵 %u, %.2fs 떨어짐)\n",
-		pSession->PlayerId(), Shared::SpecOf(held).name, g.id, nWorld, g.drop.fallSeconds);
+	pSession->SetHeldWeapon(Shared::Weapon{});
+	printf("[총] 플레이어 %u : %s 떨굼 (바닥 총 %u, 맵 %u, %.2fs 떨어짐, 탄 %u / %u)\n",
+		pSession->PlayerId(), Shared::SpecOf(held).name, g.id, nWorld, g.drop.fallSeconds,
+		(unsigned)g.weapon.magazine, (unsigned)g.weapon.Spec().magazineSize);
 }
 
-//워커가 남긴 줍기 · 떨구기 요청을 처리한다. 같은 틱에 둘 다 왔으면 떨구기 → 줍기 순서.
-void HandleWeaponRequests(const SessionPtr &pSession)
+//장전 요청(2026-11-27) — 되면(Weapon::StartReload) 당사자에게 «장전 중» 을 알린다. 안 되면(탄창 가득 · 이미 장전 중 · 빈손) 무시.
+void HandleReloadRequest(const SessionPtr &pSession)
 {
-	bool bPickup = false, bDrop = false;
-	uint8_t source = 0;
-	uint32_t id = 0;
-	pSession->TakeWeaponRequests(bPickup, source, id, bDrop);
-	if (!bPickup && !bDrop) return;
-	if (!pSession->InWorld() || !pSession->HasPos()) return;
+	Shared::Weapon &weapon = pSession->HeldWeaponState();
+	if (!weapon.StartReload()) return;
+	SendAmmo(pSession);
+	printf("[탄] 플레이어 %u : %s 장전 시작 (%.1fs, 탄 %u / %u)\n", pSession->PlayerId(), weapon.Spec().name,
+		weapon.Spec().reloadSeconds, (unsigned)weapon.magazine, (unsigned)weapon.Spec().magazineSize);
+}
 
-	const uint32_t nWorld = pSession->World();
+//줍기 요청 — 진열(게임 맵) 또는 바닥 총. 거리를 다시 재고, 들고 있으면 떨군 뒤 바꿔 든다.
+//  (2026-11-27 HandleWeaponRequests 에서 떼어 냈다 — 동작 같음, 탄 상태만 더함)
+void HandlePickupRequest(const SessionPtr &pSession, uint32_t nWorld, uint8_t source, uint32_t id)
+{
 	ServerWorld &world = g_worlds[nWorld];
 	const UINT32 nPlayerId = pSession->PlayerId();
 
-	if (bDrop && Shared::IsWeaponType(pSession->HeldWeapon()))
-	{
-		DropHeldWeapon(pSession, nWorld);
-		const Shared::WeaponEquipPacket equip = MakeEquip(nPlayerId, Shared::WeaponType::None);
-		SendToWorld(nWorld, &equip, (int)sizeof(equip), 0);
-	}
-
-	if (!bPickup) return;
-
-	//줍는 총 — 진열(게임 맵) 또는 바닥 총
+	//줍는 총 — 진열(게임 맵) 또는 바닥 총. 탄 상태 = 진열이면 가득, 바닥 총이면 떨군 때 그대로(2026-11-27).
 	Shared::WeaponType type = Shared::WeaponType::None;
+	Shared::Weapon picked;
 	Shared::Vec3d where{};
 	size_t nGroundIndex = (size_t)-1;
 	if (source == Shared::kPickupFromShowcase)
 	{
 		if (!world.hasShowcase || id >= Shared::kWeaponShowcaseSlotCount) return;
 		type = world.showcase[id].type;
+		picked = Shared::Weapon(type);
 		where = world.showcase[id].position;
 	}
 	else if (source == Shared::kPickupFromGround)
@@ -1457,12 +1536,13 @@ void HandleWeaponRequests(const SessionPtr &pSession)
 			if (world.ground[i].id != id) continue;
 			nGroundIndex = i;
 			type = world.ground[i].type;
+			picked = world.ground[i].weapon;
 			where = world.ground[i].drop.rest.position;
 			break;
 		}
 		if (nGroundIndex == (size_t)-1) return;		//그 사이 누가 주웠다
 	}
-	if (!Shared::IsWeaponType(type)) return;
+	if (!Shared::IsWeaponType(type) || picked.type != type) return;
 
 	//거리 — 서버가 아는 위치에서 다시 잰다(클라 예측과 조금 다를 수 있어 여유를 둔다)
 	const Shared::Vec3d body = pSession->Move().position;
@@ -1489,11 +1569,41 @@ void HandleWeaponRequests(const SessionPtr &pSession)
 		}
 	}
 
-	pSession->SetHeldWeapon(type);
+	pSession->SetHeldWeapon(picked);
 	const Shared::WeaponEquipPacket equip = MakeEquip(nPlayerId, type);
 	SendToWorld(nWorld, &equip, (int)sizeof(equip), 0);
-	printf("[총] 플레이어 %u : %s 주움 (%s, %.1fm)\n", nPlayerId, Shared::SpecOf(type).name,
-		source == Shared::kPickupFromShowcase ? "공중 진열" : "바닥", fDist);
+	SendAmmo(pSession);		//그 총의 탄 상태(2026-11-27) — 든 총(WeaponEquip) 뒤에 보낸다
+	printf("[총] 플레이어 %u : %s 주움 (%s, %.1fm, 탄 %u / %u)\n", nPlayerId, Shared::SpecOf(type).name,
+		source == Shared::kPickupFromShowcase ? "공중 진열" : "바닥", fDist,
+		(unsigned)picked.magazine, (unsigned)picked.Spec().magazineSize);
+}
+
+//워커가 남긴 줍기 · 떨구기 · 장전 요청을 처리한다. 같은 틱에 여럿 왔으면 떨구기 → 줍기 → 장전 순서.
+void HandleWeaponRequests(const SessionPtr &pSession)
+{
+	bool bPickup = false, bDrop = false, bReload = false;
+	uint8_t source = 0;
+	uint32_t id = 0;
+	pSession->TakeWeaponRequests(bPickup, source, id, bDrop, bReload);
+	if (!bPickup && !bDrop && !bReload) return;
+	if (!pSession->InWorld() || !pSession->HasPos()) return;
+
+	const uint32_t nWorld = pSession->World();
+	const UINT32 nPlayerId = pSession->PlayerId();
+
+	if (bDrop && Shared::IsWeaponType(pSession->HeldWeapon()))
+	{
+		DropHeldWeapon(pSession, nWorld);
+		const Shared::WeaponEquipPacket equip = MakeEquip(nPlayerId, Shared::WeaponType::None);
+		SendToWorld(nWorld, &equip, (int)sizeof(equip), 0);
+		SendAmmo(pSession);		//빈손(2026-11-27)
+	}
+
+	if (bPickup)
+		HandlePickupRequest(pSession, nWorld, source, id);
+
+	if (bReload)
+		HandleReloadRequest(pSession);
 }
 
 //그 맵에 새로 들어온 사람에게 — 바닥 총 전부(누운 자세) · 다른 사람이 든 총 · 자기 총.
@@ -1517,6 +1627,9 @@ void SendWeaponSnapshot(const SessionPtr &pSession, const std::vector<SessionPtr
 		const Shared::WeaponEquipPacket equip = MakeEquip(list[i]->PlayerId(), held);
 		pSession->Send(&equip, (int)sizeof(equip));
 	}
+
+	//자기 총의 탄 상태(2026-11-27) — 접속 직후 · 맵을 바꾼 뒤. 자기 총(WeaponEquip, 위 반복)보다 뒤에.
+	SendAmmo(pSession);
 }
 
 /////////////////////////////////////////////////////////////////////////
@@ -1604,7 +1717,7 @@ DWORD WINAPI ThreadNpcTick(LPVOID pParam)
 	const DWORD dwIntervalMs = 33;
 	const float fDt = (float)dwIntervalMs / 1000.0f;
 
-	std::vector<srv::PlayerView> players;
+	std::vector<srv::PlayerView> players[Shared::kWorldCount];   //맵마다(2026-11-19)
 	std::vector<srv::NpcView>    views;
 	std::vector<FireRequest>     fires;
 	std::vector<uint32_t>        despawned;
@@ -1648,11 +1761,20 @@ DWORD WINAPI ThreadNpcTick(LPVOID pParam)
 
 			//0-2) 총 (2026-11-15) — 그 맵에 새로 들어온 사람에게 바닥 총 · 든 총을 보내고, 줍기 · 떨구기 요청을 처리한다.
 			//     ★ 이동 판정 뒤 — 떨군 총의 손 자리 · 줍기 거리를 이번 틱 위치로 잰다.
+			//     ★ 2026-11-27 장전 — 하던 장전의 시간을 흐른 만큼 줄이고, 다 되면 채워서 알린다. 이번 틱에 시작한 장전은 다음 틱부터 줄인다
+			//       (요청 처리보다 먼저). 맵을 바꾸는 중(맵 밖)에는 시계가 멈춘다.
 			for (size_t i = 0; i < list.size(); ++i)
 			{
 				if (!list[i]->InWorld()) continue;
 				if (list[i]->TakeWeaponSnapshot())
 					SendWeaponSnapshot(list[i], list);
+				Shared::Weapon &weapon = list[i]->HeldWeaponState();
+				if (weapon.AdvanceReload((float)elapsed))
+				{
+					SendAmmo(list[i]);
+					printf("[탄] 플레이어 %u : %s 장전 끝 (탄 %u / %u)\n", list[i]->PlayerId(), weapon.Spec().name,
+						(unsigned)weapon.magazine, (unsigned)weapon.Spec().magazineSize);
+				}
 				HandleWeaponRequests(list[i]);
 			}
 
@@ -1675,15 +1797,18 @@ DWORD WINAPI ThreadNpcTick(LPVOID pParam)
 			}
 		}
 
-		//1) 스폰한 플레이어를 모은다(접속하면 서버가 바로 스폰한다 — B안).
-		//   NPC 는 게임 맵에만 있으므로 게임 맵에 있는 사람만 쫓는다(2026-11-01 맵 번호).
-		players.clear();
+		//1) 스폰한 플레이어를 맵마다 모은다(접속하면 서버가 바로 스폰한다 — B안).
+		//   NPC 는 자기 맵에 있는 사람만 쫓는다(2026-11-01 맵 번호 · 2026-11-19 맵마다 NPC 무리).
+		for (uint32_t w = 0; w < Shared::kWorldCount; ++w)
+			players[w].clear();
 		{
 			std::vector<SessionPtr> list = SnapshotSessions();
 
 			for (size_t i = 0; i < list.size(); ++i)
 			{
-				if (!list[i]->HasPos() || list[i]->World() != Shared::kWorldGameMap) continue;
+				if (!list[i]->HasPos() || !list[i]->InWorld()) continue;
+				const uint32_t nWorld = list[i]->World();
+				if (nWorld >= Shared::kWorldCount) continue;
 
 				float pos[3];
 				list[i]->LastPos(pos);
@@ -1693,23 +1818,33 @@ DWORD WINAPI ThreadNpcTick(LPVOID pParam)
 				pv.pos.x = pos[0];
 				pv.pos.y = pos[1];
 				pv.pos.z = pos[2];
-				players.push_back(pv);
+				players[nWorld].push_back(pv);
 			}
 		}
 
-		//2) 첫 틱에 한 번 — 시작 지점(SpawnPoint, Landing L1 지면)에서 떨어진 띠에 무리지어 깐다(2026-10-29).
+		//2) 맵을 다 읽은 뒤 첫 틱에 한 번 — 그 맵의 시작 지점(SpawnPoint, Landing L1 지면)에서 떨어진 띠에 무리지어 깐다(2026-10-29).
 		//   자리가 플레이어 위치에 매이지 않으므로 첫 플레이어를 기다리지 않는다. 값은 NpcWorld.cpp 상단.
-		if (g_npcWorld.Empty())
-		{
-			float spawn[3];
-			SpawnPoint(g_worlds[Shared::kWorldGameMap], spawn);
-			g_npcWorld.SpawnGroups(Shared::Vec3{ spawn[0], spawn[1], spawn[2] }, srv::kNpcSpawnCount);
-			printf("NPC %zu 마리를 무리 %zu개로 시작 지점 둘레에 배치했습니다. (빈자리를 못 찾고 세운 자리 %d)\n",
-				g_npcWorld.Count(), g_npcWorld.GroupCount(), g_npcWorld.BlockedPlacements());
-		}
-
+		//   ★ 2026-11-19 — 게임 맵(0)은 시작할 때 읽었으니 첫 틱에, 예시 행성(1 ~ 5)은 누가 처음 들어오려 해 다 읽힌(WORLD_READY) 뒤 첫 틱에.
+		//     지형 · 충돌체 포인터는 그 맵이 다 읽힌 뒤로 바뀌지 않는다(g_worlds 머리 주석).
 		//3) 행동 트리를 돌리고 결정대로 위치를 옮긴다. 쓰러진 NPC 의 재등장 시계도 여기서 돈다.
-		g_npcWorld.Tick(players, fDt);
+		for (uint32_t w = 0; w < Shared::kWorldCount; ++w)
+		{
+			if (WorldState(w) != WORLD_READY) continue;
+			srv::NpcWorld &npcWorld = g_npcWorlds[w];
+			if (npcWorld.Empty())
+			{
+				ServerWorld &world = g_worlds[w];
+				npcWorld.SetTerrain(&world.terrain);
+				npcWorld.SetCollision(world.move.collision);   //없으면(NULL) 지형만 본다
+				npcWorld.SetIdBase(NpcIdBase(w));
+				float spawn[3];
+				SpawnPoint(world, spawn);
+				npcWorld.SpawnGroups(Shared::Vec3{ spawn[0], spawn[1], spawn[2] }, srv::kNpcSpawnCount);
+				printf("[NPC] 맵 %u(%s) — %zu 마리를 무리 %zu개로 시작 지점 둘레에 배치했습니다. (번호 %u ~, 빈자리를 못 찾고 세운 자리 %d)\n",
+					w, Shared::WorldName(w), npcWorld.Count(), npcWorld.GroupCount(), NpcIdBase(w), npcWorld.BlockedPlacements());
+			}
+			npcWorld.Tick(players[w], fDt);
+		}
 
 		//3-1) 이번 틱에 들어온 사격을 판정한다.
 		//     ★ 판정은 이 스레드 한 곳에서만 한다. 워커는 큐에 넣기만 했다.
@@ -1722,36 +1857,43 @@ DWORD WINAPI ThreadNpcTick(LPVOID pParam)
 				ResolveFire(fires[i], list);
 		}
 
-		//3-2) 쓰러진 NPC 를 알린다. 이게 없으면 클라 화면에 그대로 서 있는다.
-		g_npcWorld.TakeDespawned(despawned);
-		for (size_t i = 0; i < despawned.size(); ++i)
-			BroadcastNpcDespawn((UINT32)despawned[i]);
-
-		//4) 게임 맵에 있는 사람에게 뿌린다(2026-11-01 맵 번호 — 다른 맵 사람에게는 보내지 않는다). PlayerMove 와 같은 방식이다.
-		g_npcWorld.Snapshot(views);
-
-		for (size_t i = 0; i < views.size(); ++i)
+		//3-2) 쓰러진 NPC 를 그 맵에 알린다. 이게 없으면 클라 화면에 그대로 서 있는다.
+		//4) 그 맵에 있는 사람에게만 뿌린다(2026-11-01 맵 번호 — 다른 맵 사람에게는 보내지 않는다). PlayerMove 와 같은 방식이다.
+		//   ★ 2026-11-19 — 맵마다. 그 맵에 아무도 없으면 SendToWorld 가 보낼 곳이 없을 뿐이다(무리는 계속 돈다).
+		const bool bLogNpc = (++nTicks >= 30);   //1초에 한 번만 상태를 찍는다. 매 틱 찍으면 좌표 로그에 묻힌다.
+		if (bLogNpc) nTicks = 0;
+		for (uint32_t w = 0; w < Shared::kWorldCount; ++w)
 		{
-			Shared::NpcStatePacket pkt = {};
-			pkt.header.size = (uint16_t)sizeof(pkt);
-			pkt.header.type = Shared::PacketType::NpcState;
-			pkt.npcId  = views[i].npcId;
-			pkt.pos[0] = views[i].pos.x;
-			pkt.pos[1] = views[i].pos.y;
-			pkt.pos[2] = views[i].pos.z;
+			srv::NpcWorld &npcWorld = g_npcWorlds[w];
+			if (npcWorld.Empty()) continue;
 
-			SendToWorld(Shared::kWorldGameMap, &pkt, (int)sizeof(pkt), 0);
+			npcWorld.TakeDespawned(despawned);
+			for (size_t i = 0; i < despawned.size(); ++i)
+				BroadcastNpcDespawn(w, (UINT32)despawned[i]);
+
+			npcWorld.Snapshot(views);
+			for (size_t i = 0; i < views.size(); ++i)
+			{
+				Shared::NpcStatePacket pkt = {};
+				pkt.header.size = (uint16_t)sizeof(pkt);
+				pkt.header.type = Shared::PacketType::NpcState;
+				pkt.npcId  = views[i].npcId;
+				pkt.pos[0] = views[i].pos.x;
+				pkt.pos[1] = views[i].pos.y;
+				pkt.pos[2] = views[i].pos.z;
+
+				SendToWorld(w, &pkt, (int)sizeof(pkt), 0);
+			}
+
+			if (bLogNpc && !views.empty() && !players[w].empty())
+			{
+				printf("[NPC] 맵 %u(%s) %zu 마리 / 추격 %d 마리 / 맞아서 멈춤 %d 마리 (플레이어 %zu명)\n",
+					w, Shared::WorldName(w), views.size(), npcWorld.ChasingCount(), npcWorld.StunnedCount(), players[w].size());
+			}
 		}
 
-		//1초에 한 번만 상태를 찍는다. 매 틱 찍으면 좌표 로그에 묻힌다.
-		if (++nTicks >= 30)
+		if (bLogNpc)
 		{
-			nTicks = 0;
-			if (!views.empty())
-			{
-				printf("[NPC] %zu 마리 / 추격 %d 마리 / 맞아서 멈춤 %d 마리 (플레이어 %zu명)\n",
-					views.size(), g_npcWorld.ChasingCount(), g_npcWorld.StunnedCount(), players.size());
-			}
 			//이동 판정 계측(2026-10-29) — 초당 처리한 입력 수(1명당 약 60이 정상) · 넘쳐 버린 입력 누계
 			//  2026-11-01 맵 번호 — 맵별 인원(맵 번호:인원, 맵 없음 = 바꾸는 중 · 실패)과 그 맵 충돌체 유무를 함께 찍는다.
 			{
@@ -1885,7 +2027,6 @@ int main()
 	if (!LoadTerrain())
 		return 0;
 	ServerWorld &gameWorld = g_worlds[Shared::kWorldGameMap];
-	g_npcWorld.SetTerrain(&gameWorld.terrain);
 
 	//이동 판정 세계 (B안, 2026-10-29) — 충돌체는 없어도 켠다(지형만 막는다).
 	gameWorld.move.terrain = &gameWorld.terrain;
@@ -1893,8 +2034,7 @@ int main()
 	//총 진열 6개(2026-11-15) — 클라와 같은 자리. 줍기 출처라 자리는 늘 정하고, 충돌체는 맵 충돌체가 있을 때만 넣는다
 	//(없으면 클라도 없이 예측한다).
 	SetupWeaponShowcase(gameWorld);
-	//NPC 스폰 자리도 같은 충돌체를 피한다(2026-10-29). 없으면 지형만 본다.
-	g_npcWorld.SetCollision(gameWorld.move.collision);
+	//NPC 는 맵마다 행동 스레드가 그 맵을 다 읽은 첫 틱에 깐다(2026-11-19) — 지형 · 충돌체(없으면 지형만)도 그때 준다.
 	//게임 맵은 다 읽었다(2026-11-01 맵 번호). 예시 행성(1 ~ 5)은 누가 처음 들어오려 할 때 읽는다(RequestWorldLoad).
 	::InterlockedExchange(&g_worldState[Shared::kWorldGameMap], WORLD_READY);
 
@@ -1974,7 +2114,8 @@ int main()
 	printf("    좌표 패킷 크기 = %d 바이트 / NPC 패킷 크기 = %d 바이트\n",
 		(int)sizeof(Shared::PlayerMovePacket),
 		(int)sizeof(Shared::NpcStatePacket));
-	printf("    NPC %d 마리(무리당 %d)를 30Hz 로 굴려 전원에게 뿌립니다.\n", srv::kNpcSpawnCount, srv::kNpcGroupSize);
+	printf("    NPC 맵마다 %d 마리(무리당 %d)를 30Hz 로 굴려 그 맵 사람에게 뿌립니다 — 예시 행성은 처음 들어오려는 사람이 있어 읽힌 뒤부터.\n",
+		srv::kNpcSpawnCount, srv::kNpcGroupSize);
 	printf("    플레이어 이동은 입력(%d 바이트, 초당 60개)으로 받아 서버가 판정합니다 — 상태 %d 바이트를 당사자에게 30Hz.\n",
 		(int)sizeof(Shared::PlayerInputPacket), (int)sizeof(Shared::PlayerStatePacket));
 	while (1)

@@ -307,40 +307,12 @@ namespace srv {
 			e.group = firstGroup + uint32_t(i / groupSize);
 			e.npc.position = PickMemberPosition(e.group);
 			e.npc.speed = kNpcSpeed;
-			e.npc.health = Shared::kMaxHealth;
+			e.npc.health = e.npc.maxHealth;   // 2026-11-27 몬스터 체력 200(Shared::NPC 기본값 = kNpcMaxHealth). 전엔 플레이어와 같은 kMaxHealth(100)
 			e.ctx.npc = e.npcId;
 			e.ctx.Allocate(nodeCount);
 
 			entries.push_back(std::move(e));
 		}
-	}
-
-	/////////////////////////////////////////////////////////////////////
-	//  레이에 가장 먼저 맞는 살아 있는 NPC.
-	bool NpcWorld::Raycast(const Shared::Vec3& origin, const Shared::Vec3& direction,
-		float maxDistance, uint32_t& outNpcId, float& outDistance) const
-	{
-		bool  found = false;
-		float nearest = maxDistance;
-
-		for (size_t i = 0; i < entries.size(); ++i)
-		{
-			if (!entries[i].alive) continue;
-
-			float dist = 0.0f;
-			if (!Shared::PhysicsCalculator::RaySphere(origin, direction,
-				entries[i].npc.position, Shared::kHitRadius, nearest, dist))
-				continue;
-
-			if (found && dist >= nearest) continue;
-
-			found = true;
-			nearest = dist;
-			outNpcId = entries[i].npcId;
-			outDistance = dist;
-		}
-
-		return found;
 	}
 
 	/////////////////////////////////////////////////////////////////////
@@ -402,7 +374,7 @@ namespace srv {
 				if (e.respawnTimer > 0.0f) continue;
 
 				e.npc.position = PickMemberPosition(e.group);
-				e.npc.health = Shared::kMaxHealth;
+				e.npc.health = e.npc.maxHealth;   // 2026-11-27 가득(200) 으로 다시 선다
 				e.hitStunTicks = 0;
 				e.alive = true;
 				continue;
