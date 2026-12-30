@@ -684,7 +684,7 @@ volatile LONG	g_bRunning = 1;						//종료 시 행동 스레드를 세운다
 //  ★ 다 읽은 맵은 그 뒤로 읽기만 한다 — g_worldState 가 WORLD_READY 가 된 뒤에만 보므로 락이 필요 없다.
 //  ★ 맵마다 다른 것은 접지면 · 충돌체 · 스폰 방향뿐이다(모든 맵이 같은 행성 중심 · 반경 — PlanetConst.h).
 //  ★ NPC 는 맵마다 따로 있다(2026-11-19) — g_npcWorlds[w] 가 맵 w 의 지형 · 충돌체를 본다.
-// [SPACE] 우주 배치는 서버가 갖는다 — 판마다 20 km 정육면체 안에 예시 행성 5개의 중심을 랜덤으로(서로 최소 2 km) 뽑아 맵마다 move.center 에 넣는다.
+// [SPACE] 우주 배치는 서버가 갖는다 — 판마다 20 km 정육면체 안에 예시 행성 5개의 중심을 랜덤으로(중심끼리 최소 2 km · 벽에서 2 km) 뽑아 맵마다 move.center 에 넣는다.
 //  · 위 «모든 맵이 같은 행성 중심» 이 깨진다. 우주선 목록(위치 · 속도 · 회전 · 탑승자)도 새로 필요하고 틱 스레드만 바꾼다.
 //  · 예시 행성은 누가 들어올 때 읽는다(WORLD_NOT_LOADED). 우주선이 다가오면 미리 읽게 바꾼다 — 착륙하는데 접지면이 없으면 뚫고 지나간다.
 struct ServerWorld
@@ -1648,6 +1648,7 @@ void SendWeaponSnapshot(const SessionPtr &pSession, const std::vector<SessionPtr
 //  ③ 준비하지 못했으면 WorldJoined(ok = 0) — 어느 맵에도 없는 채로 둔다(클라는 그 맵에서 혼자 움직인다).
 // [SPACE] 세션은 늘 «맵 하나» 에 있다. 우주에 떠 있는 상태(맵 없음과 다르다)를 더해야 한다.
 //  경계는 지표에서 약 300 m(중심에서 약 950 m). 경계에 걸쳐 날 때 소속이 왔다 갔다 하지 않게 들고 나는 높이를 조금 다르게 둘 것.
+//  행성에는 모선만 착륙한다 — 자선의 착륙 요청은 서버가 거절한다.
 //  이륙 = 행성 → 우주, 착륙 = 우주 → 행성으로 소속만 바꾸고 위치 · 속도는 이어 간다(여기처럼 스폰 자리로 옮기지 않는다).
 void HandleWorldJoin(const SessionPtr &pSession)
 {
@@ -1960,6 +1961,7 @@ DWORD WINAPI ThreadAcceptLoop(LPVOID pParam)
 			const ServerWorld &gameWorld = g_worlds[Shared::kWorldGameMap];
 			float spawn[3];
 			SpawnPoint(gameWorld, spawn);
+			// [SPACE] 접속하면 게임 맵에 세우는 자리 — 앞으로는 우주에 떠 있는 자기 팀 모선 안에서 시작한다(맵 0 · SpawnPoint 를 쓰지 않는다).
 			pNewUser->InitMove(Shared::kWorldGameMap, gameWorld.move, spawn);
 		}
 
