@@ -3027,3 +3027,164 @@ namespace swc {
 	}
 
 } // namespace swc
+
+// ============================================================
+//  [SPACE] 우주 경계(벽) 표현 — 사용자가 준 로직 원문 (2026-12-30 «주석으로만 옮겨놔줘»). 아직 구현 없음.
+//   원문은 JavaScript · three.js · GLSL 이다. 글자 그대로 옮겼다 — 고치지 말고, 구현은 이걸 보고 따로 쓴다.
+//
+//  ■ 옮길 때 볼 것
+//    · 이동(1 ~ 3 · 5)은 서버 · 클라 공용 판정, 나머지(4 · 6 ~ 8 과 셰이더)는 클라 표시다. ext 가 «벽에서 떨어질 수 있는지» 를
+//      정하므로 서버도 우주선마다 ext 를 들고 있어야 한다. vOff · tailG 는 표시용이라 클라만 있으면 된다.
+//    · 미는 동안과 되감는 동안에는 벽을 따라 미끄러지지도 않는다(vC = 0). 같은 속도면 민 시간만큼 되감아야 벽에서 떨어진다.
+//    · 원문 속도는 120 m/s(부스트 600)다. 우리 결정은 500 m/s(PlanetConst.h).
+//    · 원문 좌표는 우주 중심이 원점이고 그 자리에 «중심 항성» 이 있다.
+//    · 원문에 정의가 없는 것: updatePlanetShapes · kelvin · K_STAR · 가림 판정 occ · 별 배치(aS · aT · aI) · 큐브맵 만들기.
+//    · three.js 는 오른손 좌표계다. 외적 · 오른쪽 축 부호를 그대로 베끼지 말 것.
+// ------------------------------------------------------------
+// // ───────── 상수 ─────────
+// const H   = 10000;                 // 정육면체 반폭 (이동 경계)
+// const ell = 10000 * Math.sqrt(3);  // 지평선 구 반지름 (정육면체 꼭짓점을 지남)
+//
+// // ───────── 상태 ─────────
+// let ext = 0;                        // 벽 너머 가상 진행 거리 (지름 방향)
+// let E = 0;                          // 연출 세기 = 1 − h_e
+// let pushing = false, lingering = false;
+// let tailG = 0;                      // 꼬리 켜짐 정도 0~1
+// const vOff = new THREE.Vector3();   // 벽에 막힌 동안의 이동 누적 (별을 반대로 옮길 양)
+// const velL = new THREE.Vector3();   // 선체 속도 = 진행 벡터
+// const vC   = new THREE.Vector3();   // 실제 좌표 이동 속도
+// const nO   = new THREE.Vector3();   // 중심 → 우주선 단위 벡터
+//
+// // ───────── 지름 거리와 h ─────────
+// function metric(p, n){
+//   const r = p.length();
+//   if(r > 1e-6) n.copy(p).divideScalar(r); else n.set(0,0,1);
+//   const h = Math.max(1e-12, 1 - (r/ell)**2);
+//   return {r, h, s:Math.sqrt(h)};
+// }
+//
+// // ───────── 연출용 h: 벽 너머 가상 위치(r + ext) 기준 ─────────
+// function eff(g){
+//   g.rv = Math.min(ell*(1 - 1e-7), g.r + ext);
+//   g.hv = Math.max(1e-12, 1 - (g.rv/ell)**2);
+//   g.he = Math.min(1, g.hv / g.h);   // 벽 안쪽(ext=0)이면 1, 밀수록 0 쪽으로
+//   g.se = Math.sqrt(g.he);
+//   E = 1 - g.he;
+//   return g;
+// }
+//
+// // ───────── 매 프레임 ─────────
+// function frame(dt){
+//   // 1) 진행 벡터: 바라보는 방향을 키 입력으로 보정
+//   const f = (keys.KeyW?1:0) - (keys.KeyS?1:0);
+//   const s = (keys.KeyD?1:0) - (keys.KeyA?1:0);
+//   const v = (keys.Space?1:0) - (keys.KeyC?1:0);
+//   const boost = keys.ShiftLeft ? 5 : 1;
+//   want.set(0,0,0).addScaledVector(fwd, f).addScaledVector(right, s).addScaledVector(upW, v);
+//   if(want.lengthSq() > 1) want.normalize();
+//   want.multiplyScalar(120 * boost);
+//   velL.lerp(want, 1 - Math.exp(-dt*4));
+//
+//   // 2) 벽 판정 + 3) 벽 너머 가상 진행
+//   let gO = eff(metric(cam.position, nO));
+//   pushing = lingering = false;
+//   let push = 0, away = 0;
+//   for(const a of ['x','y','z']){
+//     const q = cam.position[a];
+//     if(Math.abs(q) >= H - 2){
+//       push = Math.max(push,  velL[a]*Math.sign(q));   // 벽 쪽으로 미는 속도
+//       away = Math.max(away, -velL[a]*Math.sign(q));   // 벽에서 떨어지는 속도
+//     }
+//   }
+//   if(push > 5){                                       // 미는 중: 닿는 순간 선체 속도 그대로, 지평선 가까울수록 느려짐
+//     pushing = true;
+//     ext = Math.min(ell - gO.r, ext + push*gO.he*dt);
+//   } else if(ext > 0 && away > 5){                     // 돌아설 때: 벽에 붙은 채 먼저 되감음
+//     lingering = true;
+//     ext = Math.max(0, ext - away*gO.he*dt);
+//   }                                                   // 그 외 ext > 0: 유지
+//   gO = eff(gO);
+//   updatePlanetShapes(E);                              // 4) 연출 세기 반영
+//
+//   // 5) 실제 이동
+//   vC.copy(velL);
+//   const touch = Math.max(Math.abs(cam.position.x), Math.abs(cam.position.y), Math.abs(cam.position.z)) >= H - 2;
+//   if(pushing || lingering){
+//     vC.set(0,0,0);                                    // 벽에서 완전 정지
+//     vOff.addScaledVector(velL, gO.he*dt);             // 나아간 만큼 별을 반대로 옮김
+//   } else if(ext === 0){
+//     vOff.multiplyScalar(Math.exp(-dt/0.3));           // 다 돌아오면 남은 어긋남을 0으로
+//   }
+//   if(touch && want.lengthSq() < 1e-6) vC.set(0,0,0);
+//   cam.position.addScaledVector(vC, dt);
+//   for(const a of ['x','y','z']){
+//     const q = cam.position[a], c = Math.max(-H+0.5, Math.min(H-0.5, q));
+//     if(c !== q){ cam.position[a] = c; vC[a] = 0; }
+//   }
+//   gO = eff(metric(cam.position, nO));
+//
+//   // 6) 빛: 청색편이 (밝기 증가는 노출 보정으로 상쇄)
+//   const Tobs = T_STAR / gO.se;                        // T_STAR = 5800 K
+//   const kObs = kelvin(Tobs);
+//   gain.set(kObs.x/K_STAR.x, kObs.y/K_STAR.y, kObs.z/K_STAR.z);
+//
+//   // 7) 행성·중심 항성: 큐브맵 → 후처리 (시야 왜곡)
+//   post.uniforms.uN.value.copy(nO);
+//   post.uniforms.uS.value = gO.se;
+//   post.uniforms.uGain.value.copy(gain);
+//
+//   // 8) 별: 왜곡 없이 진행 벡터의 반대로만 이동 + 꼬리
+//   const F = field.material.uniforms;
+//   F.uCamP.value.copy(cam.position);                   // 가림 판정용 실제 위치
+//   F.uCamV.value.copy(cam.position).add(vOff);         // 별을 보는 위치
+//   F.uN.value.copy(nO);
+//   F.uS.value = 1;                                     // 별에는 시야 왜곡 없음
+//   F.uSo.value = gO.se;
+//   F.uE.value = E;
+//   const tgtG = (pushing || lingering) ? 1 : 0;
+//   tailG += (tgtG - tailG) * (1 - Math.exp(-dt/0.25));
+//   streak.material.uniforms.uTailV.value.copy(velL).multiplyScalar(0.25 * gO.he * tailG);
+// }
+//
+// // ───────── 행성 납작함: 자기 지름 방향(n_p)으로 √h 배 ─────────
+// function shape(p, e){
+//   const se = Math.sqrt(1 - e*(1 - p.h)), n = p.n, k = se - 1;
+//   p.Q.set(1+k*n.x*n.x, k*n.x*n.y,   k*n.x*n.z,
+//           k*n.y*n.x,   1+k*n.y*n.y, k*n.y*n.z,
+//           k*n.z*n.x,   k*n.z*n.y,   1+k*n.z*n.z);   // Q = I + (√h − 1)·n·nᵀ
+//   p.Qi.copy(p.Q).invert();
+// }
+//
+// // ───────── 후처리 셰이더 (행성·중심 항성 시야 왜곡) ─────────
+// const POST_FS = `
+//   vec3 dl = normalize(uF + (vUv.x*2.0-1.0)*uTan.x*uR + (vUv.y*2.0-1.0)*uTan.y*uU);
+//   vec3 dc = normalize(dl + (uS - 1.0)*dot(dl, uN)*uN);   // tan α_좌표 = tan α_관측 / √h
+//   vec3 c  = textureCube(env, dc).rgb * uGain;
+// `;
+//
+// // ───────── 별 점 정점 셰이더 (핵심부) ─────────
+// const STAR_VS = `
+//   float D = sqrt(1.0 - uE*(1.0 - aS*aS)) / uSo;         // 별빛 진동수 비
+//   vC = kelvin(aT*D) * aI * pow(aS, 4.0);
+//   vec3 S  = (modelMatrix * vec4(position, 1.0)).xyz;
+//   vec3 d  = S - uCamP;                                  // 가림 판정 (행성·중심 항성)
+//   vec3 dv = S - uCamV;                                  // 진행 반대로 옮겨진 별 방향
+//   vec3 dc = normalize(dv); float rr = dot(dc, uN);
+//   vec3 dl = normalize((dc - rr*uN)*uS + rr*uN);         // 혼합 모드: uS = 1 → 왜곡 없음
+//   float fz = dot(dl, uF);
+//   gl_Position = (occ || fz <= 0.02) ? vec4(2,2,2,1)
+//               : vec4(dot(dl,uR)/fz/uTan.x, dot(dl,uU)/fz/uTan.y, 0, 1);
+// `;
+//
+// // ───────── 별 꼬리 정점 셰이더 (선분: aTail 0 = 머리, 1 = 꼬리 끝) ─────────
+// const TAIL_VS = `
+//   vC *= 0.8*(1.0 - aTail);                              // 꼬리 끝으로 갈수록 어두움
+//   vec4 head = vec4(dot(dl,uR)/fz/uTan.x, dot(dl,uU)/fz/uTan.y, 0, 1);
+//   vec3 dct = normalize(dv + uTailV);                    // 0.25 s 전 별이 있던 곳 = 별 + 진행 벡터
+//   float rrt = dot(dct, uN);
+//   vec3 dt  = normalize((dct - rrt*uN)*uS + rrt*uN);
+//   float ft = dot(dt, uF);
+//   vec4 tail = ft > 0.02 ? vec4(dot(dt,uR)/ft/uTan.x, dot(dt,uU)/ft/uTan.y, 0, 1) : head;
+//   gl_Position = (occ || fz <= 0.02) ? vec4(2,2,2,1) : (aTail > 0.5 ? tail : head);
+// `;
+// ============================================================
