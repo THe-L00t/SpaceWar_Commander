@@ -1236,6 +1236,7 @@ namespace swc {
 	//  ★ 맵 번호 (2026-11-01) — 고르는 순간 서버에 JoinWorld 를 보낸다. 서버는 옛 맵에서 이 플레이어를 빼고
 	//    (다른 사람에게 PlayerLeave) 새 맵을 준비해 WorldJoined 로 답한다. 그 전까지 입력 · 사격은 보내지 않는다.
 	//    게임 맵(0)도 같은 길이다 — 서버 HandleWorldJoin 은 맵 번호를 가리지 않는다.
+	// [SPACE] 숫자키 순간이동은 디버그용이다. 실제 행성 이동은 우주선 비행으로 바뀐다 — 이 길(JoinWorld → 스폰)을 거치지 않는다.
 	void Engine::HandleDebugPlanetKeys()
 	{
 		if (input.WasPressed('0'))
@@ -1538,6 +1539,11 @@ namespace swc {
 			});
 	}
 
+	// [SPACE] 행성 바꿔 끼우기 — 텔레포트 없는 착륙에서 가장 크게 바뀔 함수다.
+	//  · «모든 맵이 같은 자리에 겹쳐 있으므로 하나만 켠다» 가 깨진다. 행성마다 제자리에 두고 여러 개를 함께 보인다.
+	//  · 접지면 · 충돌체 · planet.center 는 «지금 기준 행성» 이 바뀔 때 갈아 끼우고, 플레이어를 L1 에 다시 세우지 않는다.
+	//  · 해 방향을 플레이어 정면으로 다시 잡는 것도 우주에서는 안 된다 — 해는 우주 전체에 하나로 고정한다.
+	//  · 되돌아가는 ReturnToGameMap 도 같은 전제다.
 	void Engine::EnterDebugPlanet(size_t index)
 	{
 		PlanetDebugScene& target = sceneManager.DebugPlanet(index);
@@ -1977,6 +1983,8 @@ namespace swc {
 
 	// ★ 게임 로직 — 명세 2절상 Engine 몫이 아니다.
 	//   Input Manager → Class Bridge → Game Logic → Player (6.6.3) 로 옮길 대상이다.
+	// [SPACE] 도보 / 탑승을 가르는 자리 — 탑승 중에는 controller 대신 우주선 이동을 갱신하고 카메라를 우주선에 붙인다.
+	//  타기 · 내리기 · 착륙 키도 여기서 받되 결과는 서버가 정한다(명세 18절 원칙 4).
 	void Engine::UpdatePlayer(float dt)
 	{
 		camera.SetAiming(input.Captured() && input.MouseDown(1));
@@ -2483,6 +2491,8 @@ namespace swc {
 	}
 
 	// 렌더 추출(멀티스레딩 3.2 ④) → Renderer
+	// [SPACE] 배치된 행성들 · 우주선을 패킷에 싣는 자리. 아래는 모두 행성 하나를 전제한다:
+	//  view.up(하늘 기준) · view.planet(지평선 컬링) · activeDebugPlanet 하나만 고르는 TLAS 목록과 래스터 리스트 · skyPlanet(장식 행성).
 	void Engine::RenderFrame()
 	{
 		scene.UpdateWorldTransforms();

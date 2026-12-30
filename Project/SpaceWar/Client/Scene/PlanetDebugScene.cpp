@@ -321,6 +321,8 @@ namespace swc {
 			}
 			++fadedLakes;
 		}
+		// [SPACE] 여기로 행성마다 다른 중심이 들어온다(지금은 Engine 이 늘 같은 planet.center 를 넘긴다).
+		//  중심이 원점에서 멀어져도 배치 오브젝트 · 래스터 칸 · TLAS 목록이 맞게 따라오는지 확인할 것.
 		center = planetCenter;
 		scene.SetLocalTransform(root,
 			XMMatrixTranslation(float(planetCenter.x), float(planetCenter.y), float(planetCenter.z)));

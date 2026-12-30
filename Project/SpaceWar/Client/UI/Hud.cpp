@@ -331,6 +331,7 @@ namespace swc {
 		return true;
 	}
 
+	// [SPACE] 나침반은 행성 위쪽(up)이 있어야 성립한다. 우주에서는 숨기거나 행성 방향 표시로 바꾼다. 우주선 속도 · 행성까지 거리 표시도 후보.
 	float Hud::HeadingDegrees(const Vec3d& up, const Vec3d& forward, float previous)
 	{
 		const Vec3d axis{ 0.0, 1.0, 0.0 };   // 북극 = 월드 +Y 쪽

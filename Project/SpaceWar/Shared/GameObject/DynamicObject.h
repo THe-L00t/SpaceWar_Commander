@@ -6,6 +6,10 @@
 // 리소스와 렌더 데이터의 실물은 들지 않고 식별자만 들고 있다 (명세 6.11·6.12).
 namespace Shared {
 
+	// [SPACE] 우주선 클래스 자리 — DynamicObject 를 상속하는 새 파일(Shared/GameObject/). 새 .h/.cpp 는 vcxproj 에 등록할 것.
+	//  · 명세 6.2 계층에 우주선이 없다. 만들 때 명세와 「명세 수정기록」 도 같이 고친다.
+	//  · 필요한 것: 속도 벡터 · 탑승자 목록 · 조종사 · 상태(주차 · 이륙 · 비행 · 착륙). 자세는 Object::rotation(쿼터니언)을 쓴다.
+	//  · Object::position 은 float(Vec3)다. 이동 계산은 MoveState 처럼 Vec3d 로 따로 들 것.
 	class DynamicObject : public Object
 	{
 	public:

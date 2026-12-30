@@ -1143,6 +1143,7 @@ namespace swc {
 		//  그림자 마스크: 픽셀마다 태양 가시도 rgb(투과 물체를 지나면 연하게). RtShadow.hlsl 이 쓰고 Lighting.hlsl 이 읽는다.
 		//  0~1 값이라 8비트로 충분하다. RT 미지원 장치에서도 자원은 만들어 둔다(라이팅 테이블이 항상 가리키므로).
 		static constexpr DXGI_FORMAT kShadowFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+		// [SPACE] 5 km 밖의 행성은 그림자를 드리우지 않는다(20 km 우주에서 행성이 해를 가리는 일식). 필요한지 정한 뒤 늘릴 것.
 		static constexpr float kShadowMaxDistance = 5000.0f;   // 그림자 레이 길이(m) — 행성 지름 3.2 km 를 넘는다
 		RenderTarget                shadowMask;
 		RenderTarget                reflection;   // 4단계 [4b] — 반사 색 (R16G16B16A16_FLOAT, UAV + SRV). 5단계부터 «노이즈 제거 전», a = 맞은 거리
@@ -2047,6 +2048,10 @@ namespace swc {
 		//  바인드리스가 없어 하늘 파이프라인을 못 만든 장치는 ① 만 하고, 하늘은 BeginFrame 의 지우기 색이 남는다.
 		static constexpr D3D12_RESOURCE_STATES kSkyReadState =
 			D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+		// [SPACE] 하늘 — 지금은 어디서나 «지상 2 m 의 푸른 하늘» 이다.
+		//  · 우주: 우주 배경(별)으로 바꾸고 대기 감쇠 없는 해를 쓴다. 우주 배경 스카이박스 에셋은 아직 없다(Sky.hlsl 머리말의 10-27 결정).
+		//  · 이착륙: 고도에 따라 대기 하늘 ↔ 우주 배경을 이어 준다(텔레포트 · 로딩 없음). 전환 고도는 미결.
+		//  · 하늘 텍스처 하나를 배경 · 반사 미스 · 주변광이 같이 읽으므로 셋이 함께 바뀐다.
 		void UpdateSunAndSky(const RenderView& view)
 		{
 			if (skyDoneThisFrame) return;
@@ -5923,6 +5928,7 @@ namespace swc {
 		//  건물 같은 큰 메시로 어림하면 공이 골짜기 위로 솟아 보이는 것을 지울 수 있다.
 		//  2026-11-17 render/tlas-select — 지형 조각(ClusterCull.hlsl)과 인스턴스(Cull.hlsl) 지평선 판정이 같이 쓴다(조각 컬링이 켜졌을 때만).
 		float occluder = 0.0f;
+		// [SPACE] 가리는 공은 view.planet 하나다. 행성이 둘 이상 그려지면 아래 루프가 다른 행성의 지형 조각까지 이 중심 기준으로 잰다 — 행성마다 나눌 것.
 		if (!view.background && view.planet.w > 0.0f)
 		{
 			float lowest = (std::numeric_limits<float>::max)();

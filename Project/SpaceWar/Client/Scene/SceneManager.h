@@ -106,6 +106,10 @@ namespace swc {
 		//  명세 5절 «씬 … 전환 및 생명주기» — 어느 행성을 내릴지는 여기서 정하고, 내리기는 Engine 이 부른다(PlanetDebugScene::Release).
 		//  GPU 에 남기는 예시 행성 = 지금 행성 + 바로 전 행성. 게임 맵(0 키)은 세지 않는다(늘 남는다).
 		//  ★ 나중에 «우주에서 가까운 행성 미리 로드» 로 바뀐다(사용자) — 그때 이 규칙을 갈아 끼운다.
+		// [SPACE] 그 «나중» 이 이번 작업이다 — 들어간 순서 대신 우주선에서 가까운 순서로 읽고 내린다.
+		//  · 텔레포트 없이 착륙하므로 로딩 씬(SceneId::Loading)을 띄울 수 없다. 비행 중 뒤에서 다 읽어야 한다(LoadBatch 는 지금 로딩 씬과 묶여 있다).
+		//  · 500 m/s 에서는 10 km 앞에서 읽기 시작해도 20 s 뒤 도착한다. 행성 로드 시간을 재서 시작 거리를 정할 것.
+		//  · 해제도 비행 중에 일어난다 — GRenderer::Release 는 GPU 를 기다리므로 끊김을 확인할 것.
 		static constexpr size_t kKeptDebugPlanets = 2;
 		// 예시 행성 index 에 들어갔다(Engine::EnterDebugPlanet). 내릴 행성을 «마지막으로 들어간 때» 로 고를 때 쓴다.
 		void NoteDebugPlanetEntered(size_t index);

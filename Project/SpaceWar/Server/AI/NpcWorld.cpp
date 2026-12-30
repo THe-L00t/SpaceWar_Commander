@@ -81,6 +81,8 @@ namespace srv {
 					 a.x * b.y - a.y * b.x };
 		}
 
+		// [SPACE] 상수 대신 그 맵의 행성 중심을 받는다(SetTerrain · SetCollision 처럼 맵마다 넣어 준다). 이 파일의 PlanetCenter() 호출 전부가 대상.
+		//  NPC 좌표는 float 이다 — 원점에서 10 km 떨어진 행성에서는 약 1 mm 단위가 된다.
 		Shared::Vec3 PlanetCenter()
 		{
 			return { float(Shared::kPlanetCenterX),

@@ -684,6 +684,9 @@ volatile LONG	g_bRunning = 1;						//종료 시 행동 스레드를 세운다
 //  ★ 다 읽은 맵은 그 뒤로 읽기만 한다 — g_worldState 가 WORLD_READY 가 된 뒤에만 보므로 락이 필요 없다.
 //  ★ 맵마다 다른 것은 접지면 · 충돌체 · 스폰 방향뿐이다(모든 맵이 같은 행성 중심 · 반경 — PlanetConst.h).
 //  ★ NPC 는 맵마다 따로 있다(2026-11-19) — g_npcWorlds[w] 가 맵 w 의 지형 · 충돌체를 본다.
+// [SPACE] 우주 배치는 서버가 갖는다 — 시작할 때 20 km 정육면체 안에 행성 중심을 랜덤으로 뽑아 맵마다 move.center 에 넣는다.
+//  · 위 «모든 맵이 같은 행성 중심» 이 깨진다. 우주선 목록(위치 · 속도 · 회전 · 탑승자)도 새로 필요하고 틱 스레드만 바꾼다.
+//  · 예시 행성은 누가 들어올 때 읽는다(WORLD_NOT_LOADED). 우주선이 다가오면 미리 읽게 바꾼다 — 착륙하는데 접지면이 없으면 뚫고 지나간다.
 struct ServerWorld
 {
 	Shared::PlanetSurface	surface;		//접지면 — 클라와 같은 맵 glb 의 같은 노드(PlanetSurface::IsGroundObject)
@@ -1188,6 +1191,7 @@ void TakeFires(std::vector<FireRequest> &out)
 //  ★ 클라와 같은 스폰 좌표·지형 높이·kGroundOffset을 사용한다.
 //    클라가 자기 판단으로 되살아나지 않고 이 좌표를 받아 옮겨간다(서버 권위).
 //  ★ 맵마다 따로(2026-11-01 맵 번호) — 그 맵의 지형과 스폰 방향(게임 맵 = kPlanetSpawnUp, 예시 행성 = L1 노드).
+// [SPACE] 아래 kPlanetCenterX/Y/Z 를 그 맵의 중심(world.move.center)으로 바꾼다.
 void SpawnPoint(const ServerWorld &world, float outPos[3])
 {
 	if constexpr (Shared::kUsePlanarMap)
@@ -1642,6 +1646,8 @@ void SendWeaponSnapshot(const SessionPtr &pSession, const std::vector<SessionPtr
 //     ★ WorldJoined 를 이 맵의 다른 패킷보다 먼저 보낸다 — 클라는 이 패킷 뒤의 것만 새 맵 것으로 받는다
 //       (TCP 순서. 맵 패킷은 모두 이 스레드에서 보낸다).
 //  ③ 준비하지 못했으면 WorldJoined(ok = 0) — 어느 맵에도 없는 채로 둔다(클라는 그 맵에서 혼자 움직인다).
+// [SPACE] 세션은 늘 «맵 하나» 에 있다. 우주에 떠 있는 상태(맵 없음과 다르다)를 더해야 한다.
+//  이륙 = 행성 → 우주, 착륙 = 우주 → 행성으로 소속만 바꾸고 위치 · 속도는 이어 간다(여기처럼 스폰 자리로 옮기지 않는다).
 void HandleWorldJoin(const SessionPtr &pSession)
 {
 	uint32_t nRequested = Shared::kNoWorld;
@@ -1712,6 +1718,10 @@ void HandleWorldJoin(const SessionPtr &pSession)
 	printf("[맵] 플레이어 %u : 맵 %u(%s) 에 들어왔습니다\n", pSession->PlayerId(), nTarget, Shared::WorldName(nTarget));
 }
 
+// [SPACE] 이 틱에 우주선 판정을 넣는다(이동 판정과 같은 규칙 — 이 스레드 한 곳에서만).
+//  · 순서: 우주선 이동 · 충돌 → 탑승자 위치 갱신 → 상태 송신. 우주 경계 처리(미결)도 여기.
+//  · 송신 대상이 «같은 맵» 뿐이다. 우주의 우주선은 행성 위 사람에게도 보여야 하므로 보낼 범위를 새로 정한다.
+//  · 틱 간격은 실제 흐른 시간이 흔들린다(Sleep). 우주선도 고정 틱 입력을 세어 처리할 것.
 DWORD WINAPI ThreadNpcTick(LPVOID pParam)
 {
 	const DWORD dwIntervalMs = 33;

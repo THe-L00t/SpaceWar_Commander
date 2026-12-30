@@ -108,6 +108,12 @@ namespace swc {
 		if (eyeAlt < minAlt)
 			eye = planet.PositionAt(surfacePoint, minAlt);
 
+		// [SPACE] 우주용으로 고칠 것
+		//  · 우주선 시점: 이 함수는 up = 행성 위쪽, 최소 고도 = 지표면을 전제한다. 우주선은 자기 회전을 기준으로 삼고 거리도 더 멀다.
+		//  · 추종 지연: kFollowLag 14 에서 500 m/s 면 목표보다 약 36 m(500 ÷ 14) 뒤처진다. 우주선은 따로 잡을 것.
+		//  · 먼 평면 20 km < 우주 대각선 34.6 km — 반대쪽 구석의 행성이 잘린다. 배경 투영(아래)도 같다.
+		//  · near 0.1 m 에 far 만 늘리면 먼 곳 깊이가 뭉개진다 → reversed-Z(「LOD 적용 준비」 3.1)를 같이 검토. 렌더러 깊이 비교 · 클리어 값도 바뀐다.
+		//  · 뷰 행렬이 float 절대좌표다. 원점에서 10 km 떨어진 행성 위에서는 약 1 mm 단위로 떨린다 → 카메라 상대 좌표 검토.
 		eyePosition = ToFloat3(eye);
 
 		const XMFLOAT3 focusF = ToFloat3(focus);

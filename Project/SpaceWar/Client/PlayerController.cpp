@@ -37,6 +37,8 @@ namespace swc {
 		UpdateRenderPose(1.0);
 	}
 
+	// [SPACE] 우주선에 탄 동안에는 이 이동을 멈추고 우주선 조종 입력으로 바꾼다(조종사만). 우주선용 컨트롤러는 따로 두되
+	//  고정 틱 · 입력 기록 · Reconcile(되감기) 구조를 따른다. 보정 문턱 5 cm 는 걷기 기준이라 500 m/s 에는 다시 정할 것.
 	void PlayerController::Update(float dt, const InputManager& input, const Camera& camera)
 	{
 		frameCommands.clear();

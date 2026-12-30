@@ -32,6 +32,9 @@ namespace swc {
 	// ★ 실제 값은 Shared 에 있다. 서버도 같은 값을 봐야 NPC 가 지표면에 놓인다.
 	inline constexpr double kPlanetRadius = Shared::kPlanetRadius;
 
+	// [SPACE] center 를 상수가 아니라 서버가 보낸 배치 값으로 채운다. 지금 Engine 은 Planet 하나를 돌려 쓴다.
+	//  · 행성이 여러 개가 되면 «지금 기준 행성»(가장 가까운 · 착륙한 행성)을 고르는 곳이 필요하다.
+	//  · 우주 한가운데서는 기준 행성이 없다 — Up() · Altitude() · 중력을 부르는 쪽(카메라 · 파티클 · HUD)이 그 경우를 다뤄야 한다.
 	struct Planet
 	{
 		double radius = kPlanetRadius;   // 기준구 반지름 (m)

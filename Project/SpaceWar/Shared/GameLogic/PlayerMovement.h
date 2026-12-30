@@ -53,6 +53,11 @@ namespace Shared {
 		bool   sprinting = false;
 	};
 
+	// [SPACE] MoveWorld 는 «행성 하나» 만 안다 — center 는 배치된 그 행성의 중심으로 채운다(기본값 상수에 기대지 말 것).
+	//  · 우주에는 지면 · 행성 위쪽 · 중력 기준이 없다. PlayerMovement::Step 은 매 틱 행성 구면에 다시 붙이므로 우주선에 쓸 수 없다.
+	//    → 우주선 이동은 같은 폴더에 따로 만든다. 고정 틱 · 클라 예측 · 서버 판정 구조는 그대로 따른다.
+	//  · 500 m/s = 틱마다 8.3 m. 우주선 충돌은 지나간 구간 전체를 검사하는 스윕이어야 한다(지금 CollisionWorld 는 캡슐 겹침 · 레이만 있다).
+	//  · 탄 사람은 자기 이동을 멈추고 우주선에 붙는다. 내릴 때 PlayerMovement::Spawn 으로 지면에 다시 선다.
 	// 이동이 보는 세계 — 행성 기하 · 지형 · 충돌체. 클라 Planet 과 같은 규약(Client/Planet.h).
 	struct MoveWorld
 	{

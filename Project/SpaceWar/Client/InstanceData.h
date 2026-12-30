@@ -48,6 +48,8 @@ namespace swc {
 		DirectX::XMFLOAT3   up{ 0.0f, 1.0f, 0.0f };
 		// 2026-11-17 지형 조각 컬링(ClusterCull.hlsl) — 행성 중심(월드). w = 1 이면 «지평선 · 행성 반대편» 판정을 쓴다.
 		//  0(평면 맵 · 배경 패스 · 모름)이면 프러스텀 · 뒷면 판정만 한다.
+		// [SPACE] 행성이 하나라는 전제다. 여러 행성이 한 화면에 보이면 다른 행성의 조각 · 물체를 이 중심으로 가려 버리지 않는지 확인할 것.
+		//  우주에서는 w = 0(판정 끔)이거나 행성마다 따로. 위 up 도 우주에서는 기준이 없다(하늘 계산 — GRenderer UpdateSunAndSky).
 		DirectX::XMFLOAT4   planet{ 0.0f, 0.0f, 0.0f, 0.0f };
 		bool background = false;             // 배경 패스 뒤 깊이만 초기화한다.
 	};
