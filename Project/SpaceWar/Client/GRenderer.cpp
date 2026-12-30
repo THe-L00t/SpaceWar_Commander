@@ -2050,7 +2050,8 @@ namespace swc {
 			D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 		// [SPACE] 하늘 — 지금은 어디서나 «지상 2 m 의 푸른 하늘» 이다.
 		//  · 우주: 우주 배경(별)으로 바꾸고 대기 감쇠 없는 해를 쓴다. 우주 배경 스카이박스 에셋은 아직 없다(Sky.hlsl 머리말의 10-27 결정).
-		//  · 이착륙: 고도에 따라 대기 하늘 ↔ 우주 배경을 이어 준다(텔레포트 · 로딩 없음). 전환 고도는 미결.
+		//  · 이착륙: 고도에 따라 대기 하늘 ↔ 우주 배경을 이어 준다(씬 전환 없음). 행성 구간은 지표에서 약 300 m 까지다(PlanetConst.h).
+		//    500 m/s 그대로면 300 m 를 0.6 s 에 지난다 — 하늘이 순간에 바뀌어 보이지 않는지 확인할 것.
 		//  · 하늘 텍스처 하나를 배경 · 반사 미스 · 주변광이 같이 읽으므로 셋이 함께 바뀐다.
 		void UpdateSunAndSky(const RenderView& view)
 		{
