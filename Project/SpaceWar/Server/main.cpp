@@ -182,6 +182,8 @@ public:
 		return bHas;
 	}
 
+	// [SPACE] 아래 BeginJoin → EnterWorld 는 행성 ↔ 우주에 쓸 수 없다 — 맵 없음(kNoWorld)을 거치고, 스폰 자리로 옮기고, 밀린 입력을 버린다.
+	//  이륙 · 착륙용을 따로 만든다: 같은 틱 안에서 소속만 바꾸고 위치 · 속도 · 입력 큐 · 입력 번호는 그대로 둔다.
 	//틱 스레드 — 지금 맵에서 빠져 worldId 를 기다린다. 그동안 판정 · 송신 · 사격 · NPC 추격 대상에서 빠진다.
 	void BeginJoin(uint32_t worldId)
 	{
@@ -208,6 +210,9 @@ public:
 	void FailJoin() { m_joinWorld = Shared::kNoWorld; }
 
 	//지금 맵. 맵을 바꾸는 중 · 맵 없음이면 kNoWorld. 틱 스레드가 쓰고 다른 스레드(접속 명단)는 읽기만 한다.
+	// [SPACE] 우주를 kNoWorld 로 나타내면 안 된다 — InWorld() 가 false 면 이동 판정 · 상태 송신 · 사격 · 장전 시계가 모두 멈춘다.
+	//  우주 전용 값을 새로 두고 InWorld() 를 쓰는 곳을 «행성 위인가» 와 «게임 안인가» 로 나눈다.
+	//  우주 값으로 g_worlds[] · g_npcWorlds[] · players[] 를 색인하면 배열 밖이다(크기 kWorldCount).
 	uint32_t World() const		{ return m_world.load(); }
 	bool     InWorld() const	{ return m_world.load() < Shared::kWorldCount; }
 	uint32_t JoiningWorld() const { return m_joinWorld; }		//틱 스레드만
@@ -294,6 +299,8 @@ public:
 		StorePosition();
 	}
 
+	// [SPACE] 한 번에 입력 여러 개를 «같은 world» 로 돌린다. 우주선은 고정 틱 하나마다 경계를 넘었는지 보고 그 자리에서 기준을 바꿔야 한다
+	//  — 묶음이 끝난 뒤에 바꾸면 클라 예측과 넘는 틱이 달라져 되감긴다.
 	//틱 스레드 — 흐른 시간만큼 입력을 꺼내 순서대로 판정한다. 처리한 입력 수를 돌려준다.
 	int Simulate(const Shared::MoveWorld &world, double elapsedSeconds)
 	{
@@ -686,6 +693,11 @@ volatile LONG	g_bRunning = 1;						//종료 시 행동 스레드를 세운다
 //  ★ NPC 는 맵마다 따로 있다(2026-11-19) — g_npcWorlds[w] 가 맵 w 의 지형 · 충돌체를 본다.
 // [SPACE] 우주 배치는 서버가 갖는다 — 판마다 20 km 정육면체 안에 예시 행성 5개의 중심을 랜덤으로(중심끼리 최소 2 km · 벽에서 2 km) 뽑아 맵마다 move.center 에 넣는다.
 //  · 위 «모든 맵이 같은 행성 중심» 이 깨진다. 우주선 목록(위치 · 속도 · 회전 · 탑승자)도 새로 필요하고 틱 스레드만 바꾼다.
+//  · 뽑는 법: 1 ~ 5 번마다 중심을 각 축 −8000 ~ +8000 m 에서 균등하게 뽑고, 이미 놓은 행성과 2000 m 보다 가까우면 그 행성만 다시 뽑는다.
+//    씨앗은 판마다 달라야 한다(NPC 배치의 kLayoutSeed 처럼 고정하지 말 것). 쓴 씨앗과 중심 5개를 로그에 남기면 같은 배치를 다시 만들 수 있다.
+//  · 뽑는 때: 첫 판은 main() 에서 접속 · 틱 스레드를 띄우기 전. LoadExampleWorld 는 move.center 를 건드리지 않으므로 읽기 전에 정해도 남는다.
+//  · 서버에는 아직 «판» 이 없다(시작 · 끝 · 다시 시작 코드 없음). 판을 다시 시작하며 중심을 바꾸면 우주 좌표로 들고 있는 것을 같이 비운다:
+//    NPC 무리(g_npcWorlds) · 바닥 총(ground) · 세션 위치. 안 비우면 옛 행성 자리에 남는다. 바꾸는 것은 틱 스레드만.
 //  · 예시 행성은 누가 들어올 때 읽는다(WORLD_NOT_LOADED). 우주선이 다가오면 미리 읽게 바꾼다 — 착륙하는데 접지면이 없으면 뚫고 지나간다.
 struct ServerWorld
 {
@@ -911,6 +923,9 @@ DWORD WINAPI ThreadLoadWorld(LPVOID pParam)
 	return 0;
 }
 
+// [SPACE] 지금 부르는 곳은 HandleWorldJoin(JoinWorld 를 받았을 때) 하나다. 우주선은 JoinWorld 없이 내려가므로 미리 부를 곳이 필요하다.
+//  서버는 접지면 · 충돌체만 읽으니 판을 시작할 때 1 ~ 5 를 모두 읽어 두는 방법도 있다(걸린 시간은 LoadExampleWorld 로그에 찍힌다).
+//  WORLD_READY 가 아닌 행성에는 착륙을 받지 않는다.
 //맵 상태를 돌려준다. 아직 안 읽었으면 읽기 스레드를 띄운다(틱 스레드가 부른다).
 LONG RequestWorldLoad(uint32_t nWorld)
 {
@@ -983,6 +998,8 @@ void SendToAll(const void *pData, int nLen, UINT32 nExceptId)
 /////////////////////////////////////////////////////////////////////////
 //  이 맵에 있는 사람에게만 보낸다 (2026-11-01 맵 번호). nExceptId 는 제외한다 (0 이면 그 맵 전원).
 //  ★ 맵을 바꾸는 중 · 맵 없음인 세션은 어느 맵에도 들지 않으므로 받지 않는다.
+// [SPACE] 이륙하는 순간 지금 규칙으로는 행성에 남은 사람에게 PlayerLeave 가 가고 상태 송신도 끊긴다 — 떠오르는 우주선이 300 m 위에서 사라져 보인다.
+//  우주선 상태는 소속과 상관없이 보낸다(보낼 범위는 아래 ThreadNpcTick 머리 주석).
 void SendToWorld(uint32_t nWorld, const void *pData, int nLen, UINT32 nExceptId)
 {
 	std::vector<SessionPtr> list = SnapshotSessions();
@@ -1650,6 +1667,12 @@ void SendWeaponSnapshot(const SessionPtr &pSession, const std::vector<SessionPtr
 //  경계는 지표에서 약 300 m(중심에서 약 950 m). 경계에 걸쳐 날 때 소속이 왔다 갔다 하지 않게 들고 나는 높이를 조금 다르게 둘 것.
 //  행성에는 모선만 착륙한다 — 자선의 착륙 요청은 서버가 거절한다.
 //  이륙 = 행성 → 우주, 착륙 = 우주 → 행성으로 소속만 바꾸고 위치 · 속도는 이어 간다(여기처럼 스폰 자리로 옮기지 않는다).
+//  · 행성에서 바로 우주로 나간다(사용자 2027-01-02). 클라가 «나갔다» 고 알리는 것이 아니라, 서버가 판정한 우주선 위치로 서버가 정한다
+//    — 우주선이 있는 행성의 move.Altitude(위치)가 경계를 넘으면 우주. 클라 예측도 같은 식을 쓴다.
+//  · 우주에서는 행성 5개의 중심과 거리를 재서 경계 안에 든 행성을 그 우주선의 소속으로 한다. 중심끼리 2000 m 라 구간(중심에서 950 m)은 겹치지 않는다.
+//    나가는 높이를 들어오는 높이보다 높게 둘 때 350 m 를 넘기면 안 된다(중심에서 1000 m — 이웃 행성 구간과 겹칠 수 있다).
+//  · 소속은 사람이 아니라 우주선이 바꾸고, 탄 사람은 같은 틱에 함께 바뀐다. 걷는 사람은 지면에 다시 붙으므로(PlayerMovement::Step) 혼자 나갈 수 없다.
+//  · 행성에 남은 팀원이 있을 때 이륙을 막을지 두고 갈지는 미결(PlanetConst.h).
 void HandleWorldJoin(const SessionPtr &pSession)
 {
 	uint32_t nRequested = Shared::kNoWorld;
@@ -1809,6 +1832,7 @@ DWORD WINAPI ThreadNpcTick(LPVOID pParam)
 			}
 		}
 
+		// [SPACE] 우주선에 탄 사람은 여기서 뺀다 — 안 빼면 NPC 가 뜨고 내리는 우주선을 쫓는다(인지 거리 60 m).
 		//1) 스폰한 플레이어를 맵마다 모은다(접속하면 서버가 바로 스폰한다 — B안).
 		//   NPC 는 자기 맵에 있는 사람만 쫓는다(2026-11-01 맵 번호 · 2026-11-19 맵마다 NPC 무리).
 		for (uint32_t w = 0; w < Shared::kWorldCount; ++w)
@@ -1980,6 +2004,8 @@ DWORD WINAPI ThreadAcceptLoop(LPVOID pParam)
 		//    소켓이 IOCP 에 붙기 전에 WSASend 를 걸면 완료 통보가 오지 않아
 		//    IO_CONTEXT 가 그대로 샌다.
 
+		// [SPACE] Welcome 다음에 행성 배치(번호 · 중심)를 보낸다. 클라는 중심을 알아야 행성을 놓고 좌표를 해석하므로 다른 위치 패킷보다 먼저여야 한다.
+		//  배치를 바꾸는 쪽은 틱 스레드다 — 이 접속 스레드가 읽는 동안 바뀌지 않게 할 것.
 		//1) 너는 몇 번인가. 이게 있어야 클라가 브로드캐스트에서 자기 것을 걸러낸다.
 		Shared::WelcomePacket hello = {};
 		hello.header.size = (uint16_t)sizeof(hello);
@@ -2048,6 +2074,7 @@ int main()
 	//(없으면 클라도 없이 예측한다).
 	SetupWeaponShowcase(gameWorld);
 	//NPC 는 맵마다 행동 스레드가 그 맵을 다 읽은 첫 틱에 깐다(2026-11-19) — 지형 · 충돌체(없으면 지형만)도 그때 준다.
+	// [SPACE] 첫 판의 행성 배치(1 ~ 5 번 g_worlds[w].move.center)를 이 근처에서 뽑는다 — 아직 스레드가 없어 잠금이 필요 없다.
 	//게임 맵은 다 읽었다(2026-11-01 맵 번호). 예시 행성(1 ~ 5)은 누가 처음 들어오려 할 때 읽는다(RequestWorldLoad).
 	::InterlockedExchange(&g_worldState[Shared::kWorldGameMap], WORLD_READY);
 

@@ -105,6 +105,8 @@ namespace Shared {
 		return true;
 	}
 
+	// [SPACE] 행성 중심 상수(kPlanetCenterX/Y/Z)를 직접 쓴다 — 랜덤 배치된 행성에서는 틀린다. 지금 부르는 곳이 없다(사격은 TraceShot 이 world.center 로 잰다).
+	//  지우거나 중심을 인자로 받게 할 것.
 	bool PhysicsCalculator::TerrainBlocks(const TerrainSampler* terrain,
 		const Vec3& origin, const Vec3& direction, float distance)
 	{

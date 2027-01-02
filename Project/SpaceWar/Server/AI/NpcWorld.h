@@ -93,6 +93,8 @@ namespace srv {
 		// 스폰 자리를 고를 때 피할 정적 충돌체(건물 · 소품). 없으면(nullptr) 지형만 본다. 행동 스레드를 띄우기 전에 한 번 준다.
 		void SetCollision(const Shared::CollisionWorld* c) { collision = c; }
 
+		// [SPACE] 행성 중심도 여기서 받는다(SetTerrain 처럼 SpawnGroups 전에). 무리 중심 · NPC 자리가 우주 좌표라 깐 뒤에 중심만 바꾸면 어긋난다
+		//  — 판을 다시 시작할 때 비우고 다시 까는 함수도 필요하다(지금은 비우는 함수가 없고, main.cpp 는 Empty() 일 때만 깐다).
 		// 첫 NPC 번호(2026-11-19 맵마다 NPC 무리) — SpawnGroups 전에 한 번. 맵마다 무리가 따로라 번호가 겹치지 않게
 		//  맵 번호로 띄운다(main.cpp NpcIdBase). 클라는 번호로 노드 · 피 자리를 찾으므로 맵을 바꿔도 번호가 섞이면 안 된다.
 		void SetIdBase(uint32_t first) { nextNpcId = first; }
